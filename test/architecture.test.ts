@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { awsGraph, CLOUD, type AwsGraph } from "../src/core/aws.ts";
+import { buildView, initialState } from "../src/core/view.ts";
+import { graphOf } from "./helpers.ts";
+
+const aws = async (code: string): Promise<AwsGraph> => awsGraph(await graphOf(code));
+const lines = (g: AwsGraph): string[] => g.edges.map((e) => `${e.from} ${e.kind} ${e.to}`).sort();
+const node = (g: AwsGraph, id: string) => g.nodes.get(g.alias.get(id) ?? id)!;
+
+const lambda = (actions: string, effect = "Allow") => `
+resource "aws_sqs_queue" "q" {}
+resource "aws_iam_role" "r" {}
+resource "aws_iam_role_policy" "p" {
+  role   = aws_iam_role.r.id
+  policy = jsonencode({ Statement = [{ Effect = "${effect}", Action = ${actions}, Resource = aws_sqs_queue.q.arn }] })
+}
+resource "aws_lambda_function" "f" { role = aws_iam_role.r.arn }`;
+
+test("IAM: the actions decide the direction, and Deny is not a connection", async () => {
+  assert.deepEqual(lines(await aws(lambda(`["sqs:SendMessage"]`))), ["aws_lambda_function.f event aws_sqs_queue.q"]);
+  assert.deepEqual(lines(await aws(lambda(`["sqs:ReceiveMessage", "sqs:DeleteMessage"]`))), ["aws_sqs_queue.q event aws_lambda_function.f"]);
+  assert.deepEqual(lines(await aws(lambda(`["sqs:SendMessage"]`, "Deny"))), []);
+});
+
+test("subnets: the route table decides what is public, not the name", async () => {
+  const g = await aws(`
+resource "aws_vpc" "v" {}
+resource "aws_internet_gateway" "i" { vpc_id = aws_vpc.v.id }
+resource "aws_subnet" "web" { vpc_id = aws_vpc.v.id }
+resource "aws_subnet" "db" { vpc_id = aws_vpc.v.id }
+resource "aws_route_table" "t" {
+  vpc_id = aws_vpc.v.id
+  route {
+    cidr_block = "0.0.0.0/0"
+    gateway_id = aws_internet_gateway.i.id
+  }
+}
+resource "aws_route_table_association" "a" {
+  subnet_id      = aws_subnet.web.id
+  route_table_id = aws_route_table.t.id
+}`);
+  assert.equal(node(g, "aws_subnet.web").service, "Public subnet");
+  assert.equal(node(g, "aws_subnet.db").service, "Private subnet");
+});
+
+test("for: only the values that the expression takes are connected", async () => {
+  const g = await aws(`
+resource "aws_vpc" "v" {}
+resource "aws_subnet" "a" { vpc_id = aws_vpc.v.id }
+resource "aws_subnet" "b" { vpc_id = aws_vpc.v.id }
+locals { nets = { app = { id = aws_subnet.a.id, other = aws_subnet.b.id } } }
+resource "aws_instance" "x" { subnet_id = [for k, n in local.nets : n.id][0] }`);
+  assert.equal(node(g, "aws_instance.x").parent, node(g, "aws_subnet.a").id);
+});
+
+test("a private Route 53 zone is not an entry point for users", async () => {
+  const g = await aws(`
+resource "aws_vpc" "v" {}
+resource "aws_lb" "l" { internal = true }
+resource "aws_route53_zone" "z" {
+  name = "corp.local"
+  vpc { vpc_id = aws_vpc.v.id }
+}
+resource "aws_route53_record" "r" {
+  zone_id = aws_route53_zone.z.id
+  alias { name = aws_lb.l.dns_name }
+}`);
+  assert.equal(node(g, "aws_route53_zone.z").service, "Route 53 private zone");
+  assert.ok(!lines(g).some((l) => l.startsWith("users")));
+});
+
+test("an on-premises device is outside AWS Cloud", async () => {
+  const g = await aws(`resource "aws_customer_gateway" "office" {}\nresource "aws_sqs_queue" "q" {}`);
+  assert.equal(node(g, "aws_customer_gateway.office").parent, undefined);
+  assert.equal(node(g, "aws_sqs_queue.q").parent, CLOUD);
+});
+
+test("CodeDeploy points to the service that it updates", async () => {
+  const g = await aws(`
+resource "aws_ecs_service" "s" {}
+resource "aws_codedeploy_app" "a" {}
+resource "aws_codedeploy_deployment_group" "g" {
+  app_name = aws_codedeploy_app.a.name
+  ecs_service { service_name = aws_ecs_service.s.name }
+}`);
+  assert.deepEqual(lines(g), ["aws_codedeploy_app.a event aws_ecs_service.s"]);
+});
+
+const regions = (names: string[], extra = "") => names.map((r) => `
+provider "aws" {
+  alias  = "${r}"
+  region = "${r}"
+}
+resource "aws_sns_topic" "${r}" { provider = aws.${r} }
+resource "aws_guardduty_detector" "${r}" { provider = aws.${r} }`).join("\n") + extra;
+
+test("three equal regions are one frame that can be split; a different one stays apart", async () => {
+  const source = await graphOf(regions(["eu-west-1", "eu-west-2", "eu-west-3", "us-east-1"], `\nresource "aws_sqs_queue" "q" { provider = aws.us-east-1 }`));
+  const frames = (g: AwsGraph) => [...g.nodes.values()].filter((n) => n.type === "region").map((n) => n.title).sort();
+  const g = awsGraph(source);
+  assert.deepEqual(frames(g), ["3 regions with the same setup", "us-east-1"]);
+  const stack = [...g.nodes.values()].find((n) => n.id.startsWith("stack:"))!;
+  assert.equal([...g.nodes.values()].filter((n) => n.parent === stack.id).length, 2);
+  assert.deepEqual(frames(awsGraph(source, new Set([stack.id]))), ["eu-west-1", "eu-west-2", "eu-west-3", "us-east-1"]);
+});
+
+test("a busy 'more' card states the number of its connections instead of drawing them", async () => {
+  const code = Array.from({ length: 40 }, (_, i) => `
+resource "aws_sns_topic" "t${i}x" {}
+resource "aws_sqs_queue" "q${i}x" {}
+resource "aws_sns_topic_subscription" "s${i}x" {
+  topic_arn = aws_sns_topic.t${i}x.arn
+  endpoint  = aws_sqs_queue.q${i}x.arn
+}`).join("\n");
+  const view = buildView(await aws(code), { ...initialState(), lens: "aws" });
+  const more = view.roots.flatMap((r) => [r, ...r.children]).find((n) => n.id.startsWith("more:"))!;
+  assert.ok(more.extra > 5);
+  assert.ok(!view.edges.some((e) => e.from === more.id || e.to === more.id));
+});
+
+test("Terraform tab: mentions in both directions are one line", async () => {
+  const g = await graphOf(`
+resource "aws_sns_topic" "a" { display_name = aws_sqs_queue.b.name }
+resource "aws_sqs_queue" "b" { policy = aws_sns_topic.a.arn }`);
+  const { edges } = buildView({ ...g, edges: g.refs }, { ...initialState(), lens: "terraform", kinds: ["ref"] });
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0]!.both, true);
+});

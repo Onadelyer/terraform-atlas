@@ -13,7 +13,7 @@ export const ICONS: Record<string, IconRef> = {
   aws_subnet: bare("group subnet", NET), aws_default_subnet: bare("group subnet", NET),
   aws_internet_gateway: bare("internet gateway", NET), aws_egress_only_internet_gateway: bare("internet gateway", NET),
   aws_nat_gateway: bare("nat gateway", NET), aws_vpc_endpoint: bare("endpoints", NET),
-  aws_vpn_gateway: bare("vpn gateway", NET), aws_customer_gateway: bare("customer gateway", NET),
+  aws_vpn_gateway: bare("vpn gateway", NET),
   aws_ec2_transit_gateway: tile("transit gateway", NET),
   aws_lb: bare("application load balancer", NET), aws_alb: bare("application load balancer", NET), aws_elb: bare("classic load balancer", NET),
   aws_cloudfront_distribution: tile("cloudfront", NET), aws_route53_zone: tile("route 53", NET),
@@ -30,6 +30,10 @@ export const ICONS: Record<string, IconRef> = {
   aws_sqs_queue: tile("sqs", APP), aws_sns_topic: tile("sns", APP), aws_cloudwatch_event_bus: tile("eventbridge", APP), aws_cloudwatch_event_rule: tile("eventbridge", APP),
   aws_scheduler_schedule: tile("eventbridge scheduler", APP), aws_sfn_state_machine: tile("step functions", APP), aws_mq_broker: tile("mq", APP),
   aws_kinesis_stream: tile("kinesis data streams", NET), aws_kinesis_firehose_delivery_stream: tile("kinesis data firehose", NET), aws_msk_cluster: tile("managed streaming for kafka", NET),
+  aws_customer_gateway: tile("corporate data center", "#232F3E"), aws_route53_resolver_endpoint: tile("route 53 resolver", NET),
+  aws_emrserverless_application: tile("emr", NET), aws_emr_studio: tile("emr", NET), aws_cloudwatch_event_api_destination: bare("internet", "#232F3E"),
+  aws_config_configuration_recorder: tile("config", APP), aws_cloudtrail: tile("cloudtrail", APP), aws_guardduty_detector: tile("guardduty", SEC),
+  aws_securityhub_account: tile("security hub", SEC), aws_accessanalyzer_analyzer: bare("access analyzer", SEC),
   users: bare("users", "#232F3E"),
   aws_glue_job: tile("glue", NET), aws_glue_crawler: bare("glue crawlers", NET), aws_glue_workflow: tile("glue", NET), aws_glue_catalog_database: bare("glue data catalog", NET),
   aws_athena_workgroup: tile("athena", NET), aws_emr_cluster: tile("emr", NET),
@@ -41,6 +45,9 @@ export const ICONS: Record<string, IconRef> = {
   aws_pipes_pipe: bare("eventbridge pipes", APP), aws_fsx_lustre_file_system: tile("fsx", STORAGE), aws_fsx_windows_file_system: tile("fsx", STORAGE),
   aws_secretsmanager_secret: tile("secrets manager", SEC), aws_ssm_parameter: tile("systems manager", APP), aws_cognito_user_pool: tile("cognito", SEC),
 };
+
+/** For types without an icon of their own, and for modules whose code is unavailable. */
+export const FALLBACK = ["generic application", "template"];
 
 export interface GroupRef { icon?: string; color: string }
 /** Group colors and badges come from the styles of the draw.io sidebar. */

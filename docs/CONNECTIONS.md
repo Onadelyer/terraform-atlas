@@ -15,7 +15,7 @@ An arrow starts at whoever initiates the interaction: application → database, 
 
 ## How an arrow appears
 
-1. **Finding references.** For every attribute we determine which resource it points to. References are traced through `var`, `local`, `output`, modules, `each.value` and `dynamic` blocks.
+1. **Finding references.** For every attribute we determine which resource it points to. References are traced through `var`, `local`, `output`, modules, `each.value`, `for` expressions and `dynamic` blocks.
 2. **Choosing the type.** The type is set by the attribute or resource where the reference was found.
 3. **Translating into architecture.** Supporting resources disappear, and their connections pass to their owners. For example, the chain "listener → target group → Auto Scaling" becomes one arrow from the load balancer.
 
@@ -31,6 +31,8 @@ An arrow starts at whoever initiates the interaction: application → database, 
 | API Gateway → Lambda and others | `aws_api_gateway_integration`, `aws_apigatewayv2_integration` |
 | API Gateway → Lambda | Also `aws_lambda_permission` where `source_arn` points to the API |
 | CloudFront → S3, load balancer, API | `origin.domain_name` |
+| CloudFront → Lambda@Edge | `lambda_function_association` |
+| Load balancer → VPC endpoint → private API | IP addresses of the endpoint in the target group, `vpc_endpoint_ids` or the API policy |
 | WAF → CloudFront, load balancer, API | `web_acl_id`, `aws_wafv2_web_acl_association` |
 | Route 53 → target | `aws_route53_record`: `alias.name` or `records` |
 | EKS → nodes, Fargate | `cluster_name` |
@@ -44,7 +46,7 @@ These arrows are not in the code; they are derived by rules:
 - **A compute resource** is also public if it is in a public subnet and its security group is open to `0.0.0.0/0` or `::/0`.
 - If a public resource already receives traffic from another service, there is no arrow from users to it.
 - If the VPC has an Internet Gateway, the path goes through it.
-- WAF and Route 53 become an entry point if they pass traffic on.
+- WAF and Route 53 become an entry point if they pass traffic on. A private Route 53 zone never does.
 
 ## Events
 
@@ -61,8 +63,11 @@ These arrows are not in the code; they are derived by rules:
 | Service → Lambda | `aws_lambda_permission`, `source_arn` |
 | Step Functions → services | References in `definition` |
 | Kinesis → Firehose | `kinesis_source_configuration` |
-| CodePipeline → CodeBuild | `ProjectName` in a stage |
-| Glue Workflow → Job, Crawler | `aws_glue_trigger` |
+| CodePipeline → CodeBuild, CodeDeploy | The settings of a stage |
+| CodeDeploy → ECS, Auto Scaling, SNS | `aws_codedeploy_deployment_group` |
+| WAF → Firehose, S3 | `aws_wafv2_web_acl_logging_configuration` |
+| Secrets Manager → Lambda | `aws_secretsmanager_secret_rotation` |
+| Glue Workflow → Job → Crawler | `aws_glue_trigger`: the order follows the conditions of the triggers |
 
 When a service accesses a queue, topic, bus or stream through IAM or its configuration, that is also shown as an event.
 
@@ -70,7 +75,7 @@ When a service accesses a queue, topic, bus or stream through IAM or its configu
 
 An arrow appears if any of four signs is present:
 
-1. **IAM policy.** The service's role has a policy that mentions the resource. For example, the Lambda's role mentions `aws_dynamodb_table.receipts.arn`, so there is an arrow Lambda → DynamoDB. Standalone, inline and attached policies are checked, as well as `aws_iam_policy_document`.
+1. **IAM policy.** The service's role has a policy that allows working with the resource. The actions matter: reading a queue gives an arrow from the queue, settings-only actions give none, and `Deny` is ignored. For example, the Lambda's role mentions `aws_dynamodb_table.receipts.arn`, so there is an arrow Lambda → DynamoDB. Standalone, inline and attached policies are checked, as well as `aws_iam_policy_document`.
 2. **Configuration.** A compute resource mentions a database or storage in its settings: environment variables, a launch template, a task definition.
 3. **The security group of a database or storage.** It admits the application's security group. The port is visible on the line.
 4. **A direct attribute.** RDS Proxy → database, primary database → replica, EC2 → EBS, Firehose → S3, Glue Crawler → S3.
@@ -84,6 +89,7 @@ If security group B has an ingress rule whose source is security group A, all re
 - If the target is a database or storage, the arrow becomes "Data".
 - If a load balancer has target groups, access arrows from it are hidden, because it sends requests only there.
 - Rules with IP ranges give no arrows. A port open to the internet only helps determine where the arrow from users goes.
+- If a rule admits the whole VPC, a client is connected only when there are at most two candidates.
 - Egress rules (`egress`) and network ACLs are not taken into account.
 
 ## When there are several signs
@@ -91,6 +97,18 @@ If security group B has an ingress rule whose source is security group A, all re
 - **One direction, different types:** one arrow remains, with the more important type. The order is traffic, events, data, network access.
 - **Opposite directions:** the weaker arrow is removed. If a queue triggers a Lambda, there will be no reverse "Lambda reads the queue". If the types are the same, both remain.
 - **A collapsed frame:** the arrows of its contents go to the frame, and the number on the line shows how many were merged.
+
+## Where a resource is placed
+
+- **Public or private subnet:** a route to an Internet Gateway in the route table of the subnet, or in the main table of the VPC. The name is not used. `map_public_ip_on_launch` helps only when the VPC is not in the code.
+- **A resource in several kinds of subnets** is drawn in the VPC, and an empty subnet says "Used by …".
+- **CloudFront, public Route 53 and WAF for CloudFront** are outside regions.
+- **A customer gateway** is an on-premises device, so it is outside AWS Cloud.
+- **Three or more regions with the same setup** become one frame. It can be split in the panel.
+
+## Long lists
+
+The most important and most connected resources stay visible, and the rest go to the "N more" card. If more than five lines lead to that card, only their number is shown on it. Click the card to see everything.
 
 ## How to see the code of a connection
 
@@ -118,9 +136,9 @@ Click an arrow. The panel shows the Terraform code that created it: the relevant
 
 **Extra arrows**
 
-- **IAM:** actions are not analysed. `s3:GetObject` and `s3:PutObject` give the same arrow, and even `Deny` counts as a connection. Likewise, a service that only reads a queue may have an arrow to it.
+- **IAM:** reading and writing of a database or storage look the same: `s3:GetObject` and `s3:PutObject` both give an arrow service → S3.
 - **Permission does not mean use.** Excess access in a policy or security group gives an extra arrow.
-- **Complex `for` expressions:** a value is assumed to lead to any resource mentioned in the expression.
+- **Expressions that cannot be computed,** for example with an unknown condition: a value is assumed to lead to any resource mentioned in them.
 
 **Missing arrows**
 
@@ -133,7 +151,7 @@ Click an arrow. The panel shows the Terraform code that created it: the relevant
 
 ## The Terraform tab
 
-The logic there is different: an arrow A → B means only that the code of resource A or its settings mentions B. It draws no conclusions about traffic or data.
+The logic there is different: an arrow A → B means only that the code of resource A or its settings mentions B. It draws no conclusions about traffic or data. A line without an arrowhead means that both sides mention each other.
 
 ## Where this is in the code
 
@@ -141,7 +159,10 @@ The logic there is different: an arrow A → B means only that the code of resou
 |---|---|
 | Attributes that create a connection | `src/core/catalog.ts`: `link(...)`, `flows`, `links` |
 | Rules for security groups, IAM and configuration | `src/core/graph.ts`: `linkSecurityGroups`, `linkIam`, `linkReferences` |
+| IAM actions, their direction and `Deny` | `src/core/iam.ts` |
+| Equal regions | `src/core/aws.ts`: `sameRegions` |
 | Final type and hiding | `src/core/aws.ts`: `meaning`, `convert` |
 | Users and entry points | `src/core/aws.ts`: `entrances` |
-| Tracing references | `src/core/project.ts`: `trace` |
+| Tracing references | `src/core/project.ts`: `trace`; computing values: `src/core/evaluate.ts` |
+| Long lists and merged lines | `src/core/view.ts` |
 | Code snippets in the panel | `src/core/snippet.ts` |

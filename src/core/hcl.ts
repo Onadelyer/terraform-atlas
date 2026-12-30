@@ -19,8 +19,10 @@ export type Expr =
   | { k: "op"; op: string; args: Expr[] }
   /** The current `dynamic` element: the steps apply to every entry of `source`. */
   | { k: "item"; source: Expr; steps: Step[]; at: Place }
-  /** Something we do not evaluate but still collect references from (`for`, template directives). */
-  | { k: "opaque"; children: Expr[]; bound: string[] };
+  /** `[for v in source : body]` or `{ for k, v in source : key => body }`. */
+  | { k: "for"; names: string[]; source: Expr; key?: Expr; body: Expr; test?: Expr }
+  /** Something we do not evaluate but still collect references from (template directives). */
+  | { k: "opaque"; children: Expr[] };
 
 export interface Attr { name: string; expr: Expr; text: string; line: number }
 
@@ -142,6 +144,7 @@ function mapChildren(e: Expr, f: (e: Expr) => Expr): Expr {
     case "call":
     case "op": return { ...e, args: e.args.map(f) };
     case "cond": return { ...e, test: f(e.test), yes: f(e.yes), no: f(e.no) };
+    case "for": return { ...e, source: f(e.source), body: f(e.body), ...(e.key && { key: f(e.key) }), ...(e.test && { test: f(e.test) }) };
     case "opaque": return { ...e, children: e.children.map(f) };
   }
 }
@@ -151,7 +154,7 @@ function literalText(node: Node): string {
   return raw.replace(/\\(["\\nt])/g, (_, c: string) => (c === "n" ? "\n" : c === "t" ? "\t" : c));
 }
 
-const UNKNOWN: Expr = { k: "opaque", children: [], bound: [] };
+const UNKNOWN: Expr = { k: "opaque", children: [] };
 
 function toExpr(node: Node): Expr {
   const kids = node.children.filter((c): c is Node => !!c && c.type !== "comment" && c.type !== "(" && c.type !== ")");
@@ -220,15 +223,23 @@ function toPrimary(node: Node): Expr {
     case "template_expr": return toPrimary(node.namedChild(0)!);
     case "quoted_template":
     case "heredoc_template": return toTemplate(node);
-    case "for_expr":
+    case "for_expr": return toPrimary(node.namedChild(0)!);
     case "for_tuple_expr":
-    case "for_object_expr": {
-      const intro = node.descendantsOfType("for_intro")[0];
-      const bound = intro ? named(intro).filter((c) => c.type === "identifier").map((c) => c.text) : [];
-      return { k: "opaque", children: expressionsIn(node), bound };
-    }
-    default: return { k: "opaque", children: expressionsIn(node), bound: [] };
+    case "for_object_expr": return toFor(node);
+    default: return { k: "opaque", children: expressionsIn(node) };
   }
+}
+
+function toFor(node: Node): Expr {
+  const parts = named(node), intro = parts.find((c) => c.type === "for_intro"), test = parts.find((c) => c.type === "for_cond");
+  const source = intro && named(intro).find((c) => c.type === "expression");
+  const values = parts.filter((c) => c.type === "expression").map(toExpr), body = values.at(-1);
+  if (!intro || !source || !body) return { k: "opaque", children: expressionsIn(node) };
+  const filter = test && expressionsIn(test)[0];
+  return {
+    k: "for", names: named(intro).filter((c) => c.type === "identifier").map((c) => c.text), source: toExpr(source), body,
+    ...(values.length > 1 && { key: values[0]! }), ...(filter && { test: filter }),
+  };
 }
 
 function toBinary(node: Node): Expr {
@@ -251,7 +262,7 @@ function toTemplate(node: Node): Expr {
     if (c.type === "template_literal") return [{ k: "lit", v: c.text }];
     if (c.type === "template_interpolation" || c.type === "template_directive") {
       const inner = expressionsIn(c);
-      return inner.length === 1 && c.type === "template_interpolation" ? inner : [{ k: "opaque", children: inner, bound: [] }];
+      return inner.length === 1 && c.type === "template_interpolation" ? inner : [{ k: "opaque", children: inner }];
     }
     return [];
   });

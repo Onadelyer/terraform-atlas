@@ -13,6 +13,13 @@ npm install
 npm run preview -- examples/shop   # the diagram in a browser
 ```
 
+```bash
+npm run images                       # pictures of every example, into examples/images
+npm run images -- <folder> [output]  # pictures of your own Terraform folder
+```
+
+The result for the examples is in the [diagram gallery](examples/GALLERY.md). Pictures need Chrome or Edge installed.
+
 In VS Code, press F5, open `main.tf` and run the command "Terraform Atlas: Open Diagram".
 
 ```bash

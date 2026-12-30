@@ -1,6 +1,7 @@
 import { CATEGORY_LABEL, FACT_LABEL, moduleType, NAME_ATTRS, PLACE_ATTRS, typeDef, type Category, type EdgeKind, type TypeDef } from "./catalog.ts";
-import { display, evaluate, type Value } from "./evaluate.ts";
+import { display, evaluate, follow, type Value } from "./evaluate.ts";
 import { attr, pick, type Block, type Expr, type Place } from "./hcl.ts";
+import { exprGrants, resourceGrants, useOf, type Grant } from "./iam.ts";
 import { inputsOf, type Input } from "./inputs.ts";
 import { blockTargets, join, targets, type Module, type Project, type Resource, type Scope, type Target } from "./project.ts";
 import { chain, mergeReasons, SECRET, Snippets, type Reason, type Snippet } from "./snippet.ts";
@@ -45,6 +46,8 @@ export interface GNode {
   open: string[];
   /** Subnets the resource spans. */
   spans: string[];
+  /** For a subnet: what works in it but is drawn in the frame around it, because it spans several subnets. */
+  usedBy?: string[];
   badges: Badge[];
   details: Detail[];
   file: string;
@@ -96,6 +99,13 @@ export interface Graph {
 }
 
 const GENERIC = new Set(["this", "main", "default", "example"]);
+const VPC = /^aws_(default_)?vpc$/;
+/** Build tools receive names to put them into a config file: they do not work with the database themselves. */
+const BUILD = /^aws_(codebuild_project|codepipeline|codedeploy_app)$/;
+/** Module inputs that carry permissions rather than settings. */
+const POLICY_INPUT = /polic(y|ies)|statement/;
+/** More neighbours than this, and "one of them is the client" becomes a guess. */
+const MAX_NEAR = 2;
 const MAX_ACCESS_PAIRS = 400;
 export const KIND_RANK: EdgeKind[] = ["traffic", "event", "data", "access", "ref"];
 
@@ -187,7 +197,8 @@ class Builder {
     const n = instances(r);
     return {
       ...blank(r.address, r.type, def), container: def.role === "container", external: r.mode === "data",
-      title: title(r), name: awsName(r.block, scope, def.cat === "network" ? r.name : title(r), def), facts: factsOf(r.block, scope, def), exposed: isExposed(r.type, r.block, scope), subtitle, module: r.module.address, file: r.block.file, line: r.block.line,
+      title: title(r), name: awsName(r.block, scope, def.cat === "network" ? r.name : nameOf(r), def), facts: factsOf(r.block, scope, def),
+      ...(isPrivateZone(r.type, r.block, scope) && { tone: "private" as const }), exposed: isExposed(r.type, r.block, scope), subtitle, module: r.module.address, file: r.block.file, line: r.block.line,
       print: printOf(r.block, scope),
       ...(n !== 1 && { count: n }),
     };
@@ -263,6 +274,8 @@ class Builder {
     if (this.nodes.has(r.address) || this.labels.has(r.address)) return [{ id: r.address, trail: [] }];
     if (seen.has(r.address)) return [];
     seen.add(r.address);
+    // `data "aws_network_interface"` looks up an address of something we already have.
+    if (r.mode === "data" && r.type === "aws_network_interface") return uniqHits(this.refs(r).flatMap((t) => this.holdersOf(t, seen)));
     const def = typeDef(r.type);
     if (def.role !== "detail") return [];
     if (r.type.endsWith("lb_target_group")) {
@@ -277,6 +290,8 @@ class Builder {
       const found = uniqHits((a === "*" ? this.refs(r) : this.at(r, a)).flatMap((t) => this.holdersOf(t, seen)));
       if (found.length) return a === "*" ? found.slice(0, 1) : found;
     }
+    // A region has one Config recorder, so the channel next to it is its own.
+    if (r.type === "aws_config_delivery_channel") return this.active.filter((x) => x.type === "aws_config_configuration_recorder" && x.module === r.module).map((x) => ({ id: x.address, trail: [] }));
     return [];
   }
 
@@ -302,6 +317,7 @@ class Builder {
     }
     const r = t.resource;
     if (/_subnet_group$/.test(r.type)) return this.at(r, "subnet_ids").flatMap((x) => this.containers(x));
+    if (r.type === "aws_batch_compute_environment") return this.at(r, "compute_resources.subnets").flatMap((x) => this.containers(x));
     if (r.mode === "data") return this.externalContainer(r);
     return this.nodes.get(r.address)?.container ? [r.address] : [];
   }
@@ -334,6 +350,9 @@ class Builder {
       if (parent && parent !== node.id) node.parent = parent;
       return;
     }
+    // A default subnet never names its network: it is always the default one of the same region.
+    const home = node.type === "aws_default_subnet" && [...this.nodes.values()].find((n) => n.type === "aws_default_vpc" && n.module === node.module);
+    if (home) { node.parent = home.id; return; }
     // The network is not specified directly, but the security group belongs to a specific VPC.
     const vpc = blockTargets(block, scope.module).flatMap((t) => (t.kind === "resource" && t.resource.type === "aws_security_group" ? this.at(t.resource, "vpc_id") : [])).flatMap((t) => this.containers(t))[0];
     if (vpc && vpc !== node.id) node.parent = vpc;
@@ -349,7 +368,8 @@ class Builder {
 
   private placeNodes(): void {
     for (const n of [...this.nodes.values()]) {
-      if (n.container) continue;
+      // A database cluster is a frame too, but its place depends on how the subnets were grouped.
+      if (n.container && n.type !== "aws_rds_cluster") continue;
       const r = this.project.resources.get(n.id);
       if (r) {
         this.place(n, r.block, { module: r.module, block: r.block });
@@ -377,39 +397,48 @@ class Builder {
     return first?.find((c) => rest.every((r) => r.includes(c)));
   }
 
-  /** A subnet is public when its route table leads to an Internet Gateway. */
+  /**
+   * A subnet is public when its route table leads to an Internet Gateway. Without a table of its own it uses
+   * the main one of its VPC. `map_public_ip_on_launch` only hands out addresses: without a route they are useless.
+   */
   private markSubnets(): void {
-    const toIgw = (r: Resource, path: string) => this.at(r, path).some((t) => t.kind === "resource" && t.resource.type === "aws_internet_gateway");
-    const publicTables = new Set<string>();
-    const tables = new Map<string, string[]>();
+    const resources = (r: Resource, path: string) => this.at(r, path).flatMap((t) => (t.kind === "resource" ? [t.resource] : []));
+    const toIgw = (r: Resource, path: string) => resources(r, path).some((t) => t.type === "aws_internet_gateway");
+    /** The main table of a VPC is known by the VPC itself: `aws_vpc.x.main_route_table_id`. */
+    const isPublic = new Set<string>(), main = new Map<string, string>(), tables = new Map<string, string[]>();
     for (const r of this.active) {
-      if (r.type.endsWith("route_table") && toIgw(r, "route.gateway_id")) publicTables.add(r.address);
-      if (r.type === "aws_route" && toIgw(r, "gateway_id")) for (const t of this.at(r, "route_table_id")) if (t.kind === "resource") publicTables.add(t.resource.address);
-      if (r.type === "aws_route_table_association") {
-        const rt = this.at(r, "route_table_id").flatMap((t) => (t.kind === "resource" ? [t.resource.address] : []));
-        for (const t of this.at(r, "subnet_id")) if (t.kind === "resource") for (const x of rt) push(tables, t.resource.address, x);
-      }
+      if (r.type === "aws_default_route_table") for (const v of resources(r, "default_route_table_id")) main.set(v.address, r.address);
+      if (r.type === "aws_main_route_table_association") for (const v of resources(r, "vpc_id")) for (const t of resources(r, "route_table_id")) main.set(v.address, t.address);
+      if (/^aws_(default_)?route_table$/.test(r.type) && toIgw(r, "route.gateway_id")) isPublic.add(r.address);
+      if (r.type === "aws_route" && toIgw(r, "gateway_id")) for (const t of resources(r, "route_table_id")) isPublic.add(t.address);
+      if (r.type === "aws_route_table_association") for (const n of resources(r, "subnet_id")) for (const t of resources(r, "route_table_id")) push(tables, n.address, t.address);
     }
+    const leads = (table: string) => isPublic.has(table) || isPublic.has(main.get(table) ?? "");
     for (const n of this.nodes.values()) {
+      if (n.type === "aws_default_subnet") n.tone = "public";
       if (n.type !== "aws_subnet" || n.tone) continue;
       const r = this.project.resources.get(n.id);
       if (!r || r.mode === "data") continue;
-      const rts = tables.get(n.id);
-      const publicIp = evaluate(attr(r.block, "map_public_ip_on_launch"), { module: r.module, block: r.block });
-      if (rts) n.tone = rts.some((t) => publicTables.has(t)) ? "public" : "private";
-      else if (publicIp === true) n.tone = "public";
+      const own = tables.get(n.id), vpc = this.project.resources.get(n.parent ?? "");
+      if (own) n.tone = own.some(leads) ? "public" : "private";
+      else if (vpc?.mode === "managed") n.tone = leads(vpc.address) ? "public" : "private";
+      // The network was created elsewhere and we cannot see its routes, so the setting is the only sign.
+      else if (evaluate(attr(r.block, "map_public_ip_on_launch"), { module: r.module, block: r.block }) === true) n.tone = "public";
     }
   }
 
   /** `private_a` and `private_b` are one logical group in different zones. */
   private groupSubnets(): void {
-    const groups = new Map<string, GNode[]>();
+    const groups = new Map<string, GNode[]>(), plain = new Map<string, GNode>();
     for (const n of this.nodes.values()) {
       const name = this.project.resources.get(n.id)?.name;
       if (n.type !== "aws_subnet" || !n.parent || !name) continue;
       const stem = /^(.+?)[_-]?(?:(?:az|zone)?[_-]?(?:\d+[a-f]?|(?<=[_-])[a-f])|(?<=[_-])(?:one|two|three|first|second|third))$/.exec(name)?.[1]?.replace(/[_-]+$/, "");
-      if (stem) push(groups, `tier:${n.parent}/${stem}/${n.tone ?? ""}`, n);
+      const key = (x: string) => `tier:${n.parent}/${x}/${n.tone ?? ""}`;
+      if (stem) push(groups, key(stem), n); else plain.set(key(name), n);
     }
+    // `public_subnet` next to `public_subnet2` is the first of the same series.
+    for (const [id, n] of plain) groups.get(id)?.unshift(n);
     for (const [id, members] of groups) {
       const first = members[0]!;
       if (members.length < 2) continue;
@@ -429,7 +458,8 @@ class Builder {
       const m = r?.module ?? this.moduleOf(n.id);
       return providerRegion(r ? attr(r.block, "provider") : undefined, m);
     };
-    const top = [...this.nodes.values()].filter((n) => !n.parent);
+    // CloudFront and Route 53 belong to the whole account, so they stay outside the regions.
+    const top = [...this.nodes.values()].filter((n) => !n.parent && !this.isGlobal(n));
     const regions = new Map(top.map((n) => [n.id, regionOf(n) ?? "main region"]));
     if (new Set(regions.values()).size > 1) {
       for (const n of top) {
@@ -445,6 +475,12 @@ class Builder {
       this.virtualGroup(id, CATEGORY_LABEL[cat], "Regional services", cat, 50, parent);
       for (const n of list) n.parent = id;
     }
+  }
+
+  private isGlobal(n: GNode): boolean {
+    const r = this.project.resources.get(n.id);
+    if (n.type === "aws_wafv2_web_acl" && r) return evaluate(attr(r.block, "scope"), { module: r.module, block: r.block }) === "CLOUDFRONT";
+    return Boolean(typeDef(n.aws || n.type).global);
   }
 
   private virtualGroup(id: string, name: string, service: string, cat: Category, weight: number, parent: string | undefined): string {
@@ -467,7 +503,8 @@ class Builder {
         if (this.labels.has(id)) { out.labels.add(id); continue; }
         if (t.kind !== "resource" || seen.has(id)) continue;
         seen.add(id);
-        const part = typeDef(t.resource.type).role === "part";
+        // A build only rewrites the image in a task definition: the roles and repositories of the task are not its own.
+        const part = typeDef(t.resource.type).role === "part" && !(BUILD.test(r.type) && t.resource.type === "aws_ecs_task_definition");
         if (part) out.parts.push(t.resource);
         if (part || t.resource.type === "aws_iam_policy_document") visit(this.refs(t.resource), trail);
       }
@@ -483,6 +520,7 @@ class Builder {
       const own = this.detailsOf.get(n.id) ?? [];
       const reach = r ? this.reach(r) : this.moduleReach(n.id);
       const labels = new Set(reach.labels);
+      if (n.type === "aws_sfn_state_machine" && r) this.passJobRole(r, labels, reach.nodes);
       for (const d of own) for (const l of this.reach(d).labels) labels.add(l);
       for (const d of [...own, ...reach.parts]) {
         owned.add(d.address);
@@ -510,12 +548,30 @@ class Builder {
     for (const l of this.labels.values()) if (!l.members.length) this.unplaced.push({ id: l.id, label: l.service, file: l.file, line: l.line });
   }
 
-  private moduleReach(id: string): ReturnType<Builder["reach"]> {
+  /** The definition names the role a job will run with. It is the job's role, not the state machine's. */
+  private passJobRole(r: Resource, labels: Set<string>, found: Map<string, Place[]>): void {
+    const own = new Set(this.hits(r, "role_arn").map((h) => h.id));
+    const job = [...found.keys()].map((id) => this.nodes.get(id)!).find((n) => n.type === "aws_emrserverless_application");
+    for (const id of labels) {
+      const l = this.labels.get(id)!;
+      if (l.type !== "aws_iam_role" || own.has(id)) continue;
+      labels.delete(id);
+      if (!job) continue;
+      l.members.push(job.id);
+      job.badges.push({ id, short: l.short, label: l.title });
+    }
+  }
+
+  private moduleReach(id: string, skip?: RegExp): ReturnType<Builder["reach"]> {
     const out = { nodes: new Map<string, Place[]>(), labels: new Set<string>(), parts: [] as Resource[] };
     const m = this.project.modules.find((x) => x.address === id);
     if (!m?.call) return out;
-    for (const h of uniqHits(blockTargets(m.call, m.parent!).flatMap((t) => this.holdersOf(t)))) {
+    const attrs = m.call.attrs.filter((a) => skip !== POLICY_INPUT || !POLICY_INPUT.test(a.name)), found = blockTargets({ ...m.call, attrs }, m.parent!);
+    for (const h of uniqHits(found.flatMap((t) => this.holdersOf(t)))) {
       if (this.nodes.has(h.id)) out.nodes.set(h.id, h.trail); else out.labels.add(h.id);
+    }
+    for (const t of found) if (t.kind === "resource" && /^aws_iam_policy/.test(t.resource.type)) {
+      for (const [to, trail] of this.reach(t.resource).nodes) if (!out.nodes.has(to)) out.nodes.set(to, [...t.trail, ...trail]);
     }
     return out;
   }
@@ -538,10 +594,20 @@ class Builder {
         }
       }
     }
+    for (const r of this.active) {
+      if (r.type !== "aws_config_delivery_channel") continue;
+      for (const from of this.holders(r)) for (const [path, kind] of [["s3_bucket_name", "data"], ["sns_topic_arn", "event"]] as const) {
+        for (const to of this.hits(r, path)) this.connect(from.id, to.id, this.because(kind, "delivery channel", chain(to.trail)), r.address);
+      }
+    }
     this.linkGateways();
     this.linkSecurityGroups();
-    this.linkIam();
+    this.linkOrigins();
+    this.linkGlue();
     this.linkReferences();
+    // IAM goes last: a permission matters less than any other sign.
+    this.linkIam();
+    this.linkVpcWide();
     this.dropWeaker();
   }
 
@@ -598,16 +664,83 @@ class Builder {
     return this.hits(r, path).map((h) => h.id).filter((id) => this.labels.has(id));
   }
 
-  /** A role's policy names a bucket → resources with this role work with the bucket. */
+  /** CloudFront often names the load balancer by its domain: `domain_name = var.domain`, and the DNS record has the same name. */
+  private linkOrigins(): void {
+    const scopeOf = (r: Resource): Scope => ({ module: r.module, block: r.block });
+    const key = (e: Expr, scope: Scope): string | undefined => {
+      const v = evaluate(e, scope);
+      if (typeof v === "string" && v) return v;
+      const end = follow(e, scope);
+      return end.expr.k === "ref" && end.expr.root === "var" ? `${end.scope.module.address}|var.${String(end.expr.steps[0])}` : undefined;
+    };
+    for (const cf of this.active.filter((r) => r.type === "aws_cloudfront_distribution")) for (const e of pick(cf.block, "origin.domain_name")) {
+      const domain = key(e, scopeOf(cf));
+      if (!domain || targets(e, scopeOf(cf)).some((t) => this.holdersOf(t).length)) continue;
+      for (const record of this.active.filter((r) => r.type === "aws_route53_record")) {
+        const name = attr(record.block, "name");
+        if (!name || key(name, scopeOf(record)) !== domain) continue;
+        const line = record.block.attrs.find((a) => a.name === "name")!.line;
+        for (const h of [...this.hits(record, "alias.name"), ...this.hits(record, "records")]) {
+          this.connect(cf.address, h.id, this.because("traffic", "origin", [...(e.k === "ref" ? [e.at] : []), { file: record.block.file, line }, ...h.trail], "The origin is a domain name, and a DNS record with the same name points to this resource."), record.address);
+        }
+      }
+    }
+  }
+
+  /** The steps of a workflow: what a trigger waits for → what it starts. Jobs are often named by plain text. */
+  private linkGlue(): void {
+    const types = { job_name: "aws_glue_job", crawler_name: "aws_glue_crawler" };
+    for (const r of this.active) {
+      if (r.type !== "aws_glue_trigger") continue;
+      const scope: Scope = { module: r.module, block: r.block };
+      const steps = (block: string): Hit[] => uniqHits(Object.entries(types).flatMap(([a, type]) => {
+        const found = this.hits(r, `${block}.${a}`), names = pick(r.block, `${block}.${a}`).map((e) => evaluate(e, scope));
+        return found.length ? found : this.active.filter((x) => x.type === type && names.includes(evaluate(attr(x.block, "name"), { module: x.module, block: x.block }) ?? NaN)).map((x) => ({ id: x.address, trail: [{ file: r.block.file, line: r.block.line }] }));
+      }));
+      const before = steps("predicate.conditions"), from = before.length ? before : this.hits(r, "workflow_name");
+      for (const a of from) for (const b of steps("actions")) this.connect(a.id, b.id, this.because("event", before.length ? "then" : "starts", chain(a.trail, b.trail)), r.address);
+    }
+  }
+
+  /** A role's policy names a bucket → resources with this role work with the bucket. The actions give the direction. */
   private linkIam(): void {
     for (const l of this.labels.values()) {
       if (l.type !== "aws_iam_role" || !l.members.length) continue;
       const role = this.project.resources.get(l.id);
-      const inline = role ? this.hits(role, "inline_policy.policy") : [];
-      const used = new Map(inline.filter((h) => this.nodes.has(h.id)).map((h) => [h.id, h.trail]));
-      for (const d of this.detailsOf.get(l.id) ?? []) for (const [id, trail] of this.reach(d).nodes) if (!used.has(id)) used.set(id, trail);
-      const reasons = [...used].map(([id, trail]) => [id, this.because("data", "IAM", chain(trail), `IAM role policy: ${l.title}`)] as const);
-      for (const m of l.members) if (!this.nodes.get(m)!.container) for (const [id, reason] of reasons) this.connect(m, id, reason, l.id);
+      const grants = [...(role ? resourceGrants(role) : []), ...(this.detailsOf.get(l.id) ?? []).flatMap((d) => resourceGrants(d))];
+      this.allow(l.members.filter((m) => !this.nodes.get(m)!.container), grants, `IAM role policy: ${l.title}`, l.id);
+    }
+    // A module whose code is unavailable creates its role inside, but the policy is passed to it from here.
+    for (const m of this.project.modules) {
+      if (!m.opaque || !m.call || !this.nodes.has(m.address) || this.nodes.get(m.address)!.container) continue;
+      const scope: Scope = { module: m.parent!, block: m.call };
+      this.allow([m.address], m.call.attrs.filter((a) => POLICY_INPUT.test(a.name)).flatMap((a) => exprGrants(a.expr, scope)), `Policy passed to the module: ${m.name}`, m.address);
+    }
+  }
+
+  private allow(members: string[], grants: Grant[], about: string, via: string): void {
+    const used = new Map<string, { trail: Place[]; actions?: string[] }>();
+    for (const g of grants) for (const h of this.holdersOf(g.target)) {
+      if (!this.nodes.has(h.id)) continue;
+      const hit = used.get(h.id);
+      if (!hit) used.set(h.id, { trail: h.trail, ...(g.actions && { actions: g.actions }) });
+      else if (hit.actions && g.actions) hit.actions = [...hit.actions, ...g.actions];
+      else delete hit.actions;
+    }
+    for (const [id, { trail, actions }] of used) {
+      const to = this.nodes.get(id)!, use = useOf(to.aws || to.type, actions);
+      if (use === "none") continue;
+      // Several services often share one role. If the code shows which of them works with the resource, the others only have spare permissions.
+      const proven = members.filter((m) => this.edges.has(`${m}→${id}`) || this.edges.has(`${id}→${m}`));
+      const reason = this.because(use === "in" ? "event" : "data", "IAM", chain(trail), about);
+      for (const m of proven.length ? proven : members) {
+        // The pipeline passes files to its stages by itself.
+        if (/codebuild/.test(m) && !proven.length && [...this.edges.values()].some((e) => e.to === id && e.notes.includes("artifacts"))) continue;
+        // A known direction is stronger: whoever is configured to send to a queue is not its reader.
+        const back = this.edges.get(use === "in" ? `${m}→${id}` : `${id}→${m}`);
+        if (back && (back.kind === "event" || back.kind === "traffic")) continue;
+        if (use === "in") this.connect(id, m, reason, via); else this.connect(m, id, reason, via);
+      }
     }
   }
 
@@ -615,12 +748,41 @@ class Builder {
     const stores = new Set<Category>(["database", "storage", "messaging"]);
     for (const n of this.nodes.values()) {
       if (n.container) continue;
-      const r = this.project.resources.get(n.id);
-      for (const [id, trail] of (r ? this.reach(r) : this.moduleReach(n.id)).nodes) {
-        const to = this.nodes.get(id)!;
-        if (to.container) continue;
-        const uses = n.cat === "compute" && stores.has(to.cat) && to.type !== "aws_ecr_repository";
+      const r = this.project.resources.get(n.id), type = n.aws || n.type;
+      const found = (r ? this.reach(r) : this.moduleReach(n.id, POLICY_INPUT)).nodes;
+      // Step Functions starts the EMR job, but it is the job that reads the bucket.
+      const emr = type === "aws_sfn_state_machine" ? [...found.keys()].find((x) => this.nodes.get(x)?.type === "aws_emrserverless_application") : undefined;
+      for (const [id, trail] of found) {
+        const to = this.nodes.get(id)!, kind = to.aws || to.type;
+        if (to.container && to.cat !== "database") continue;
+        if (emr && kind === "aws_s3_bucket") {
+          this.edges.delete(`${n.id}→${id}`);
+          this.connect(emr, id, this.because("data", "job", chain(trail), "The state machine starts a job in this application, and the job's parameters name the bucket."), n.id);
+          continue;
+        }
+        const uses = typeDef(type).cat === "compute" && !BUILD.test(type) && (stores.has(to.cat) || kind === "aws_secretsmanager_secret") && kind !== "aws_ecr_repository";
         this.connect(n.id, id, this.because(uses ? "data" : "ref", uses ? "reference in configuration" : "reference", chain(trail)), n.id);
+      }
+    }
+  }
+
+  /** A database or broker open to its whole VPC: when there is no better sign, the few servers next to it are its clients. */
+  private linkVpcWide(): void {
+    const vpcOf = (id: string) => this.chain(id).find((c) => VPC.test(this.nodes.get(c)?.type ?? ""));
+    const busy = new Set([...this.edges.values()].filter((e) => e.kind !== "ref").map((e) => e.to));
+    for (const r of this.active) {
+      if (r.type !== "aws_security_group") continue;
+      const scope: Scope = { module: r.module, block: r.block };
+      for (const id of this.labels.get(r.address)?.members ?? []) {
+        const n = this.nodes.get(id)!, vpc = this.project.resources.get(vpcOf(id) ?? "");
+        if (busy.has(id) || !vpc || !(n.cat === "database" || /^aws_(msk_cluster|mq_broker)$/.test(n.type))) continue;
+        const cidr = evaluate(attr(vpc.block, "cidr_block"), { module: vpc.module, block: vpc.block });
+        const rules = r.block.blocks.filter((b) => b.type === "ingress" && cidr !== undefined && [evaluate(attr(b, "cidr_blocks"), scope)].flat().includes(cidr));
+        const near = [...this.nodes.values()].filter((x) => x.cat === "compute" && !x.container && vpcOf(x.id) === vpc.address);
+        if (!rules.length || near.length > MAX_NEAR) continue;
+        for (const b of rules) for (const x of near) {
+          this.connect(x.id, id, this.because("access", portText(b, scope), [{ file: b.file, line: b.line }], "There is no direct reference in the code. The security group admits the whole VPC, and this is one of the few servers in it."), r.address);
+        }
       }
     }
   }
@@ -709,9 +871,17 @@ function toDetail(r: Resource): Detail {
   return { id: r.address, label: typeDef(r.type).label, file: r.block.file, line: r.block.line };
 }
 
-/** A person calls `module.vpc.aws_vpc.this` "vpc", not "this". */
+/** A person calls `module.vpc.aws_vpc.this` "vpc", not "this", and `module.alb_server.aws_alb.alb` "alb_server", not "alb". */
+function nameOf(r: Resource): string {
+  const flat = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!GENERIC.has(r.name) && !flat(r.type).includes(flat(r.name))) return r.name;
+  for (let m: Module | undefined = r.module; m?.parent; m = m.parent) if (!GENERIC.has(m.name)) return m.name;
+  return r.name;
+}
+
 function title(r: Resource): string {
-  return GENERIC.has(r.name) && r.module.name ? r.module.name : r.name;
+  const name = nameOf(r);
+  return GENERIC.has(name) ? short(r) : name;
 }
 
 function known(e: Expr | undefined, scope: Scope): string {
@@ -735,6 +905,11 @@ function isExposed(type: string, block: Block, scope: Scope): boolean {
   if (/^aws_(a|e)?lb$/.test(type)) { const e = attr(block, "internal"); return !e || evaluate(e, scope) === false; }
   if (type === "aws_api_gateway_rest_api") return !pick(block, "endpoint_configuration.types").some((e) => JSON.stringify(evaluate(e, scope) ?? "").includes("PRIVATE"));
   return /^aws_(cloudfront_distribution|apigatewayv2_api|appsync_graphql_api|apprunner_service|amplify_app|globalaccelerator_accelerator|elastic_beanstalk_environment)$/.test(type);
+}
+
+/** Such a zone answers only inside its networks. */
+function isPrivateZone(type: string, block: Block, scope: Scope): boolean {
+  return type === "aws_route53_zone" && (block.blocks.some((b) => b.type === "vpc") || !!attr(block, "vpc_id") || evaluate(attr(block, "private_zone"), scope) === true);
 }
 
 function shortValue(v: Value): string {
@@ -779,6 +954,8 @@ function sizeOf(e: Expr, scope: Scope): number | undefined {
   if (e.k === "list") return e.items.length;
   if (e.k === "obj") return e.entries.length;
   if (e.k === "call" && (e.name === "toset" || e.name === "tomap") && e.args[0]) return sizeOf(e.args[0], scope);
+  // A filter that depends on the elements makes the number unknown.
+  if (e.k === "for") return e.test ? undefined : sizeOf(e.source, scope);
   if (e.k !== "ref" || e.steps.length !== 1 || typeof e.steps[0] !== "string") return undefined;
   const { module } = scope;
   if (e.root === "local") { const next = module.locals.get(e.steps[0]); return next && sizeOf(next, { module }); }

@@ -94,6 +94,7 @@
     "typecheck": "tsc --noEmit",
     "test": "node --test 'test/*.test.ts'",
     "preview": "npm run build && node scripts/preview.ts",
+    "images": "npm run build && node scripts/images.ts",
     "check": "npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {
