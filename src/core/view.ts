@@ -1,0 +1,277 @@
+import path from "node:path/posix";
+import type { Category, EdgeKind } from "./catalog.ts";
+import { CLOUD } from "./aws.ts";
+import type { Change, GNode, Graph } from "./graph.ts";
+
+export type Lens = "aws" | "terraform";
+
+export interface ViewState {
+  lens: Lens;
+  budget: number;
+  /** The person's decisions. Automation does not change them. */
+  open: Record<string, boolean>;
+  /** Containers whose full list is shown. */
+  full: string[];
+  /** Stacks of identical resources shown item by item. */
+  split: string[];
+  kinds: EdgeKind[];
+}
+
+export const DEFAULT_KINDS: EdgeKind[] = ["traffic", "event", "access", "data"];
+export const initialState = (budget = 40): ViewState => ({ lens: "aws", budget, open: {}, full: [], split: [], kinds: [...DEFAULT_KINDS] });
+
+export interface Chip { type: string; short: string; label: string; cat: Category; count: number; ids: string[] }
+export interface Tally { added: number; removed: number; modified: number; affected: number }
+
+export interface VNode {
+  id: string;
+  kind: "frame" | "closed" | "card" | "more";
+  node?: GNode;
+  title: string;
+  /** Containers merged with this one into a chain. */
+  merged: string[];
+  chips: Chip[];
+  /** How many types did not fit into the summary. */
+  extra: number;
+  tally: Tally;
+  files: string[];
+  children: VNode[];
+}
+
+export interface VEdge { id: string; from: string; to: string; kind: EdgeKind; change?: Change; members: string[] }
+export interface View { roots: VNode[]; edges: VEdge[]; visible: number }
+
+const LIST_LIMIT = 12;
+/** The top level of the architecture gets more room: the services themselves are there. */
+const CLOUD_LIMIT = 24;
+const limitOf = (id: string): number => (id === CLOUD ? CLOUD_LIMIT : LIST_LIMIT);
+const MAX_CHIPS = 4;
+const CAT_ORDER: Category[] = ["edge", "network", "compute", "messaging", "database", "storage", "security", "module", "monitoring", "other"];
+const KIND_ORDER: EdgeKind[] = ["traffic", "event", "data", "access", "ref"];
+
+export class Tree {
+  readonly nodes: Map<string, GNode>;
+  readonly kids = new Map<string, GNode[]>();
+  private readonly leafCache = new Map<string, GNode[]>();
+
+  constructor(graph: Graph, lens: Lens) {
+    this.nodes = lens === "aws" ? graph.nodes : byModule(graph);
+    for (const n of this.nodes.values()) {
+      const key = n.parent && this.nodes.has(n.parent) ? n.parent : "";
+      const list = this.kids.get(key);
+      if (list) list.push(n); else this.kids.set(key, [n]);
+    }
+    for (const list of this.kids.values()) list.sort(order);
+  }
+
+  children(id: string): GNode[] {
+    return this.kids.get(id) ?? [];
+  }
+
+  /** All ordinary resources inside a container. */
+  leaves(id: string): GNode[] {
+    let hit = this.leafCache.get(id);
+    if (!hit) this.leafCache.set(id, (hit = this.children(id).flatMap((c) => (c.container ? this.leaves(c.id) : [c]))));
+    return hit;
+  }
+
+  inside(id: string): GNode[] {
+    return this.children(id).flatMap((c) => [c, ...this.inside(c.id)]);
+  }
+
+  ancestors(id: string): string[] {
+    const out: string[] = [];
+    for (let at = this.nodes.get(id)?.parent; at && this.nodes.has(at); at = this.nodes.get(at)!.parent) out.push(at);
+    return out;
+  }
+}
+
+/** A stable order that does not depend on file order: the same code gives the same diagram. */
+function order(a: GNode, b: GNode): number {
+  const tone = (n: GNode) => (n.tone === "public" ? 0 : n.tone === "private" ? 2 : 1);
+  return CAT_ORDER.indexOf(a.cat) - CAT_ORDER.indexOf(b.cat) || tone(a) - tone(b) || Number(b.container) - Number(a.container) || (a.id < b.id ? -1 : 1);
+}
+
+/** The "Terraform" tab: modules and files are the frames, while VPCs and subnets become cards. */
+function byModule(graph: Graph): Map<string, GNode> {
+  const out = new Map<string, GNode>();
+  const real = [...graph.nodes.values()].filter((n) => !n.virtual && !(n.external && n.id.startsWith(`${n.parent ?? "\0"}.`)));
+  const filesIn = new Map<string, Set<string>>();
+  for (const n of real) filesIn.set(n.module, (filesIn.get(n.module) ?? new Set()).add(n.file));
+
+  const frame = (id: string, title: string, service: string, parent: string | undefined, file: string): GNode => ({
+    id, type: "module", container: true, virtual: true, external: false, cat: "module", service, short: "", title, name: "", facts: [], subtitle: "", weight: 60,
+    ...(parent && { parent }), module: "", open: [], spans: [], badges: [], details: [], file, line: 0, changes: [], print: new Map(),
+  });
+  const moduleFrame = (address: string): string | undefined => {
+    if (!address) return undefined;
+    const id = `module:${address}`;
+    if (!out.has(id)) {
+      const parts = address.split(".");
+      out.set(id, frame(id, parts.at(-1)!, "Module", moduleFrame(parts.slice(0, -2).join(".")), ""));
+    }
+    return id;
+  };
+  for (const n of real) {
+    let parent = moduleFrame(n.module);
+    if (n.file && filesIn.get(n.module)!.size > 1) {
+      const id = `file:${n.module}/${n.file}`;
+      if (!out.has(id)) out.set(id, frame(id, path.basename(n.file), "File", parent, n.file));
+      parent = id;
+    }
+    const { parent: _, ...rest } = n;
+    out.set(n.id, { ...rest, container: false, ...(parent && { parent }) });
+  }
+  return out;
+}
+
+const changeBonus = (n: GNode): number => (n.change && n.change !== "affected" ? 100 : n.change ? 30 : 0);
+const rank = (n: GNode): number => n.weight + changeBonus(n);
+
+/**
+ * Greedily opens the container with the greatest benefit per added element
+ * while the number of visible elements stays within the budget.
+ */
+export function autoOpen(tree: Tree, budget: number): Set<string> {
+  const open = new Set<string>();
+  let visible = tree.children("").length;
+  const frontier = tree.children("").filter((c) => c.container);
+  const cost = (id: string) => {
+    const list = tree.children(id), leaves = list.filter((c) => !c.container).length;
+    return list.length - leaves + shownLeaves(leaves, limitOf(id));
+  };
+  const value = (c: GNode) => Math.max(rank(c), ...tree.inside(c.id).map(rank));
+  // The cloud is always open: collapsed, it says nothing.
+  const cloud = frontier.findIndex((c) => c.id === CLOUD);
+  if (cloud >= 0) {
+    frontier.splice(cloud, 1);
+    open.add(CLOUD);
+    visible += cost(CLOUD);
+    frontier.push(...tree.children(CLOUD).filter((c) => c.container));
+  }
+  while (frontier.length) {
+    let best = -1, bestScore = -1;
+    for (const [i, c] of frontier.entries()) {
+      const add = cost(c.id);
+      if (visible + add > budget) continue;
+      const score = value(c) / Math.max(1, add);
+      if (score > bestScore) [best, bestScore] = [i, score];
+    }
+    if (best < 0) break;
+    const [c] = frontier.splice(best, 1);
+    open.add(c!.id);
+    visible += cost(c!.id);
+    frontier.push(...tree.children(c!.id).filter((x) => x.container));
+  }
+  return open;
+}
+
+/** There is no point in hiding one or two elements behind a "1 more" card. */
+function shownLeaves(n: number, limit = LIST_LIMIT): number {
+  return n > limit + 2 ? limit + 1 : n;
+}
+
+export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph, state.lens)): View {
+  const open = autoOpen(tree, state.budget);
+  for (const [id, yes] of Object.entries(state.open)) if (yes) open.add(id); else open.delete(id);
+  const full = new Set(state.full);
+  /** Where to find each node on the canvas: the node itself or its nearest visible ancestor. */
+  const seat = new Map<string, string>();
+  let visible = 0;
+
+  const seatAll = (n: GNode, at: string) => { seat.set(n.id, at); for (const x of tree.inside(n.id)) seat.set(x.id, at); };
+
+  const make = (n: GNode): VNode => {
+    visible++;
+    const base = { id: n.id, node: n, title: n.title, merged: [], chips: [], extra: 0, tally: tally([n]), files: n.file ? [n.file] : [], children: [] };
+    if (!n.container) { seat.set(n.id, n.id); return { ...base, kind: "card" }; }
+    const kids = tree.children(n.id), inside = tree.inside(n.id);
+    const summary = { tally: tally([n, ...inside]), files: [...new Set([n, ...inside].map((x) => x.file).filter(Boolean))] };
+    const only = kids.length === 1 && kids[0]!.container ? kids[0]! : undefined;
+    // A frame with a single frame inside: we merge them to avoid an empty click.
+    // On the architecture, a VPC with one subnet remains a VPC.
+    if (only && !n.change && state.lens === "terraform") {
+      const inner = make(only);
+      visible--;
+      seat.set(n.id, inner.id);
+      return { ...inner, title: `${n.title} / ${inner.title}`, merged: [n.id, ...inner.merged] };
+    }
+    if (!open.has(n.id) || !kids.length) {
+      seatAll(n, n.id);
+      const all = chipsOf(tree.leaves(n.id));
+      return { ...base, ...summary, kind: "closed", chips: all.slice(0, MAX_CHIPS), extra: Math.max(0, all.length - MAX_CHIPS) };
+    }
+    seat.set(n.id, n.id);
+    return { ...base, ...summary, kind: "frame", children: list(n.id, kids) };
+  };
+
+  const list = (parent: string, kids: GNode[]): VNode[] => {
+    const leaves = kids.filter((k) => !k.container);
+    if (full.has(parent) || shownLeaves(leaves.length, limitOf(parent)) === leaves.length) return kids.map(make);
+    const keep = new Set([...leaves].sort((a, b) => rank(b) - rank(a) || order(a, b)).slice(0, limitOf(parent)));
+    const hidden = leaves.filter((l) => !keep.has(l));
+    const more = `more:${parent}`;
+    for (const h of hidden) seat.set(h.id, more);
+    visible++;
+    return [
+      ...kids.filter((k) => k.container || keep.has(k)).map(make),
+      { id: more, kind: "more", title: `${hidden.length} more`, merged: [], chips: chipsOf(hidden).slice(0, MAX_CHIPS), extra: 0, tally: tally(hidden), files: [...new Set(hidden.map((h) => h.file))], children: [] },
+    ];
+  };
+
+  const roots = list("", tree.children(""));
+  return { roots, edges: liftEdges(graph, state, tree, seat), visible };
+}
+
+/** An end inside a collapsed container is lifted to it, and identical lines are merged. */
+function liftEdges(graph: Graph, state: ViewState, tree: Tree, seat: Map<string, string>): VEdge[] {
+  const out = new Map<string, VEdge & { changes: Set<Change | undefined> }>();
+  for (const e of graph.edges) {
+    if (!state.kinds.includes(e.kind)) continue;
+    const from = seat.get(e.from), to = seat.get(e.to);
+    if (!from || !to || from === to || tree.ancestors(from).includes(to) || tree.ancestors(to).includes(from)) continue;
+    const id = `${from}→${to}`;
+    const hit = out.get(id);
+    if (!hit) { out.set(id, { id, from, to, kind: e.kind, members: [e.id], changes: new Set([e.change]) }); continue; }
+    if (KIND_ORDER.indexOf(e.kind) < KIND_ORDER.indexOf(hit.kind)) hit.kind = e.kind;
+    hit.members.push(e.id);
+    hit.changes.add(e.change);
+  }
+  return [...out.values()].map(({ changes, ...e }) => {
+    const [only] = changes;
+    const change = changes.size === 1 ? only : "modified";
+    return { ...e, ...(change && { change }) };
+  });
+}
+
+function chipsOf(leaves: GNode[]): Chip[] {
+  const by = new Map<string, Chip & { weight: number }>();
+  for (const n of leaves) {
+    const count = typeof n.count === "number" ? n.count : 1;
+    const c = by.get(n.service);
+    if (c) { c.count += count; c.ids.push(n.id); } else by.set(n.service, { type: n.type, short: n.short, label: n.service, cat: n.cat, count, ids: [n.id], weight: n.weight });
+  }
+  return [...by.values()].sort((a, b) => b.weight - a.weight || (a.label < b.label ? -1 : 1)).map(({ weight: _, ...c }) => c);
+}
+
+function tally(nodes: GNode[]): Tally {
+  const t: Tally = { added: 0, removed: 0, modified: 0, affected: 0 };
+  for (const n of nodes) if (n.change) t[n.change]++;
+  return t;
+}
+
+/** Open exactly the path that leads to the resources. */
+export function reveal(tree: Tree, state: ViewState, ids: string[]): ViewState {
+  const open = { ...state.open }, full = new Set(state.full);
+  for (const id of ids) {
+    const n = tree.nodes.get(id);
+    if (!n) continue;
+    for (const a of tree.ancestors(id)) open[a] = true;
+    if (!n.container) {
+      const parent = n.parent && tree.nodes.has(n.parent) ? n.parent : "";
+      const leaves = tree.children(parent).filter((c) => !c.container);
+      if (shownLeaves(leaves.length, limitOf(parent)) !== leaves.length) full.add(parent);
+    }
+  }
+  return { ...state, open, full: [...full] };
+}

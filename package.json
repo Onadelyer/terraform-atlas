@@ -1,0 +1,108 @@
+{
+  "name": "terraform-atlas",
+  "displayName": "Terraform Atlas",
+  "description": "Live hierarchical AWS infrastructure diagrams from Terraform code",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "publisher": "local",
+  "engines": {
+    "vscode": "^1.97.0"
+  },
+  "categories": [
+    "Visualization"
+  ],
+  "activationEvents": [
+    "onLanguage:terraform",
+    "workspaceContains:**/*.tf"
+  ],
+  "main": "./dist/extension.cjs",
+  "contributes": {
+    "commands": [
+      {
+        "command": "tfAtlas.open",
+        "title": "Open Diagram",
+        "category": "Terraform Atlas",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "tfAtlas.loadPlan",
+        "title": "Overlay Plan JSON",
+        "category": "Terraform Atlas"
+      },
+      {
+        "command": "tfAtlas.toggleHighlight",
+        "title": "Toggle Dependency Highlighting",
+        "category": "Terraform Atlas"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "tfAtlas.open",
+          "when": "resourceExtname == .tf",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "tfAtlas.open",
+          "when": "resourceExtname == .tf || explorerResourceIsFolder",
+          "group": "navigation@90"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Terraform Atlas",
+      "properties": {
+        "tfAtlas.budget": {
+          "type": "number",
+          "default": 40,
+          "minimum": 10,
+          "maximum": 300,
+          "description": "How many elements to show right after the diagram opens."
+        },
+        "tfAtlas.highlightDependencies": {
+          "type": "boolean",
+          "default": true,
+          "description": "Highlight the dependencies of the open .tf file in the Explorer."
+        }
+      }
+    },
+    "colors": [
+      {
+        "id": "tfAtlas.direct",
+        "description": "Direct dependency of a file",
+        "defaults": {
+          "dark": "#4ec9a0",
+          "light": "#0a7d57"
+        }
+      },
+      {
+        "id": "tfAtlas.indirect",
+        "description": "Indirect dependency of a file",
+        "defaults": {
+          "dark": "#7fa99a",
+          "light": "#5c8576"
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.mjs",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test 'test/*.test.ts'",
+    "preview": "npm run build && node scripts/preview.ts",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@tree-sitter-grammars/tree-sitter-hcl": "^1.2.0",
+    "@types/node": "^22.20.8",
+    "@types/vscode": "1.97",
+    "elkjs": "^0.12.2",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "web-tree-sitter": "^0.27.3"
+  }
+}

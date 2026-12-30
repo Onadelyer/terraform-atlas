@@ -1,0 +1,209 @@
+:root {
+  --bg: var(--vscode-editor-background, #1b1d21);
+  --ink: var(--vscode-editor-foreground, #d6d9de);
+  --muted: var(--vscode-descriptionForeground, #9aa1ab);
+  --line: var(--vscode-panel-border, #3a3f47);
+  --card: var(--vscode-editorWidget-background, #25282e);
+  --accent: var(--vscode-focusBorder, #3b8eea);
+  --add: var(--vscode-gitDecoration-addedResourceForeground, #6cc070);
+  --del: var(--vscode-gitDecoration-deletedResourceForeground, #e06c62);
+  --mod: var(--vscode-gitDecoration-modifiedResourceForeground, #dcb25a);
+  /* The canvas is always light, like a sheet in draw.io: the official AWS colors are designed for a white background. */
+  --paper: #fff; --slate: #232f3e; --soft: #5a6472;
+  --traffic: #232f3e; --event: #d6126f; --access: #7d8998; --data: #2f55c7; --ref: #a3abb5;
+  --p-add: #2b7d2b; --p-del: #c7251f; --p-mod: #b36b00;
+}
+body.vscode-light {
+  --bg: var(--vscode-editor-background, #ffffff); --ink: var(--vscode-editor-foreground, #24282e); --muted: var(--vscode-descriptionForeground, #5d6570);
+  --line: var(--vscode-panel-border, #d5d9df); --card: var(--vscode-editorWidget-background, #f7f8fa);
+  --add: var(--vscode-gitDecoration-addedResourceForeground, #2c7a34); --del: var(--vscode-gitDecoration-deletedResourceForeground, #b3261e); --mod: var(--vscode-gitDecoration-modifiedResourceForeground, #8a5a00);
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; }
+body { margin: 0; padding: 0; display: flex; flex-direction: column; background: var(--bg); color: var(--ink); font: 13px/1.35 var(--vscode-font-family, system-ui, sans-serif); overflow: hidden; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; }
+button:disabled { opacity: .35; cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 6px 12px; border-bottom: 1px solid var(--line); z-index: 3; }
+.bar button { padding: 4px 9px; border-radius: 4px; }
+.bar button:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+.search { position: relative; flex: 1 1 180px; max-width: 320px; }
+.search input, .time select { width: 100%; padding: 4px 8px; border-radius: 4px; border: 1px solid var(--vscode-input-border, var(--line)); background: var(--vscode-input-background, var(--card)); }
+.time label { display: flex; align-items: center; gap: 6px; flex: 0 1 330px; min-width: 0; }
+.time select { min-width: 0; }
+#results { position: absolute; inset: calc(100% + 4px) 0 auto; min-width: 280px; margin: 0; padding: 4px; list-style: none; background: var(--card); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px #0005; max-height: 60vh; overflow: auto; }
+#results li { padding: 5px 8px; border-radius: 4px; cursor: pointer; color: var(--muted); }
+#results li b { color: var(--ink); }
+#results li small { display: block; }
+#results li[aria-selected=true], #results li:not(.none):hover { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+.segments { display: flex; border: 1px solid var(--line); border-radius: 6px; padding: 1px; }
+.segments [aria-pressed=true] { background: color-mix(in srgb, var(--ink) 16%, transparent); font-weight: 600; }
+.kinds { display: flex; flex-wrap: wrap; }
+.kind { display: flex; align-items: center; gap: 6px; }
+.kind[aria-pressed=false] { opacity: .45; }
+.kind path { stroke: var(--k); stroke-width: 2; stroke-dasharray: var(--dash, none); }
+.plain { text-decoration: underline; text-underline-offset: 3px; color: var(--muted); }
+.time { font-size: 12px; flex-wrap: nowrap; }
+
+main { flex: 1; display: flex; min-height: 0; }
+.canvas { position: relative; flex: 1; min-width: 0; }
+.stage { position: absolute; inset: 0; overflow: hidden; cursor: grab; touch-action: none; }
+.stage:active { cursor: grabbing; }
+.world { position: absolute; transform-origin: 0 0; }
+.world.glide { transition: transform .28s ease-out; }
+.layer, .lines { position: absolute; top: 0; left: 0; overflow: visible; }
+/* Frame depth matters only among frames: lines and icons are always on top. */
+.layer { isolation: isolate; }
+.lines { pointer-events: none; }
+.empty { color: var(--soft) !important; position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; color: var(--muted); }
+.zoom { position: absolute; right: 12px; bottom: 12px; display: grid; background: var(--card); border: 1px solid var(--line); border-radius: 6px; }
+.zoom button { width: 32px; height: 30px; font-size: 15px; }
+.zoom button:hover { background: color-mix(in srgb, var(--ink) 10%, transparent); }
+
+.stage { background: var(--paper); color: var(--slate); font: 12px/1.25 Helvetica, Arial, sans-serif;
+  background-image: linear-gradient(#e6e8eb 1px, transparent 1px), linear-gradient(90deg, #e6e8eb 1px, transparent 1px);
+  background-size: calc(40px * var(--k, 1)) calc(40px * var(--k, 1)); background-position: var(--x, 0) var(--y, 0); }
+.stage button { color: inherit; }
+.frame, .card { position: absolute; top: 0; left: 0; transition: transform .28s ease-out, width .28s ease-out, height .28s ease-out, opacity .15s; }
+.frame { border: 1px solid var(--tone, var(--slate)); }
+.frame.virtual { border-style: dashed; }
+.frame.cloud { background: #ffffffb0; }
+.frame.cloud > .head { cursor: default; }
+.frame.subnet { border-style: dashed; }
+.frame.subnet.public, .card.closed.public { background: #f2f6e8; border-color: transparent; }
+.frame.subnet.private, .card.closed.private { background: #e6f6f7; border-color: transparent; }
+.head { display: flex; align-items: center; gap: 6px; height: 25px; padding-right: 4px; color: var(--tone, var(--slate)); cursor: pointer; }
+.head > svg { flex: none; }
+.head > :first-child:not(svg) { margin-left: 8px; }
+.public .head { color: #24742a; } .private .head { color: #0f6ba8; }
+.name { flex: 1; display: flex; align-items: baseline; gap: 6px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.name span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.name small { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; opacity: .85; }
+.name i { font-style: normal; }
+.toggle { flex: none; width: 17px; height: 17px; padding: 0; line-height: 14px; font-size: 14px; background: #fff; border: 1px solid currentColor; }
+.stage .toggle:hover { background: var(--slate); color: #fff; }
+
+.card { padding: 0; background: none; cursor: pointer; }
+.icon { display: grid; place-items: center; }
+.icon svg { display: block; }
+.icon.unknown { color: #fff; font-weight: 700; background: #5a6c86; }
+.caption { position: absolute; top: 64px; left: 50%; width: 124px; margin-left: -62px; text-align: center; }
+.caption b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 400; }
+.caption small { display: block; font-size: 11px; color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pile { display: grid; place-items: center; width: 60px; height: 60px; border: 1px dashed #5a6c86; color: #5a6c86; font-size: 16px; }
+.more:hover .pile { background: #eef1f4; }
+.card.closed { background: #fff; border: 1px solid var(--tone); }
+.card.closed.virtual { border-style: dashed; }
+.chips { display: flex; justify-content: space-around; padding: 12px 6px 0; }
+.chip { display: flex; align-items: center; gap: 3px; padding: 3px; }
+button.chip:hover { background: #00000012; }
+.hollow { margin: 14px 0 0; text-align: center; color: var(--soft); }
+
+.sign { flex: none; font-weight: 700; }
+.sign.added { color: var(--add); } .sign.removed { color: var(--del); } .sign.modified, .sign.affected { color: var(--mod); }
+.tally { display: inline-flex; gap: 6px; }
+.stage .sign.added { color: var(--p-add); } .stage .sign.removed { color: var(--p-del); } .stage .sign.modified, .stage .sign.affected { color: var(--p-mod); }
+.added { --chg: var(--p-add); } .removed { --chg: var(--p-del); } .modified, .affected { --chg: var(--p-mod); }
+.mark { position: absolute; top: -9px; right: -9px; display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; border: 2px solid #fff; color: #fff; background: var(--chg); font-weight: 700; font-size: 14px; }
+.card.changed:not(.closed) .icon { outline: 2px solid var(--chg); outline-offset: 1px; }
+.card.affected:not(.closed) .icon { outline-style: dotted; }
+.card.removed .icon { opacity: .55; }
+.card.removed .caption b { text-decoration: line-through; }
+.card.closed.changed, .frame.changed { border-color: var(--chg); }
+
+.traffic { --e: var(--traffic); } .event { --e: var(--event); --dash: 7 4; } .access { --e: var(--access); --dash: 2 4; } .data { --e: var(--data); } .ref { --e: var(--ref); --dash: 1 5; }
+.edge.added, .arrow.added { --e: var(--p-add); } .edge.removed, .arrow.removed { --e: var(--p-del); --dash: 5 5; }
+.kind.traffic { --k: var(--ink); } .kind.event { --k: #e8408f; } .kind.access { --k: #8d99a8; } .kind.data { --k: #5b82f0; } .kind.ref { --k: #8b939d; }
+.edge path { fill: none; }
+.edge .line { stroke: var(--e); stroke-width: 1.2; stroke-dasharray: var(--dash, none); transition: opacity .15s; }
+.edge .hit { stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: pointer; }
+.edge:hover .line, .edge.lit .line { stroke-width: 2.4; }
+.arrow path { fill: var(--e); }
+.many circle { fill: #fff; stroke: var(--e); }
+.many text { fill: var(--slate); font-size: 10.5px; font-weight: 600; text-anchor: middle; }
+
+/* When comparing, changes matter most, so unchanged items recede but stay readable. */
+.comparing .card:not(.changed, .closed, .lit), .comparing .edge:not(.added, .removed, .modified, .lit) { opacity: .5; }
+.focus .card:not(.lit), .focus .edge:not(.lit) { opacity: .22; }
+.card.selected:not(.closed) .icon, .card.closed.selected, .frame.selected { outline: 2px solid #1a73e8; outline-offset: 3px; }
+.card.infile:not(.closed, .selected, .changed) .icon { outline: 2px solid #1a73e880; outline-offset: 3px; }
+.card.usedbyfile:not(.closed, .selected, .changed) .icon { outline: 1px dashed #1a73e8a0; outline-offset: 3px; }
+.stage :focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }
+
+/* From afar only names are readable, so they grow and the details disappear. */
+.far .caption small, .far .name small, .far .name i { display: none; }
+.far .caption b { font-size: min(calc(11px / var(--k)), 19px); line-height: 1.1; }
+.far .head { font-size: min(calc(11px / var(--k)), 20px); }
+
+.help { position: relative; margin-left: auto; }
+.help summary { padding: 4px 9px; cursor: pointer; border-radius: 4px; }
+.help ul { position: absolute; right: 0; top: calc(100% + 6px); width: min(360px, 80vw); margin: 0; padding: 12px 14px 12px 30px; background: var(--card); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 20px #0005; }
+.help li { padding: 3px 0; }
+
+.panel { position: relative; width: min(320px, 45%); overflow: auto; padding: 14px 16px 24px; border-left: 1px solid var(--line); overflow-wrap: anywhere; }
+.panel h2 { margin: 0 28px 2px 0; font-size: 16px; }
+.panel h3 { margin: 18px 0 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.panel p { margin: 0 0 6px; }
+.panel ul { margin: 0; padding: 0; list-style: none; }
+.panel li { padding: 4px 0; }
+.panel small, .muted { color: var(--muted); }
+.panel li small { display: block; }
+.panel .via { opacity: .8; font-size: 11px; }
+.panel code { display: block; font: 12px var(--vscode-editor-font-family, monospace); color: var(--muted); }
+.panel dl { margin: 0; display: grid; gap: 1px; }
+.panel dt { color: var(--muted); font-size: 11px; margin-top: 6px; }
+.panel dd { margin: 0; font: 12px var(--vscode-editor-font-family, monospace); }
+.panel del, .panel ins { display: block; padding: 1px 6px; border-radius: 3px; font: 12px var(--vscode-editor-font-family, monospace); text-decoration: none; }
+.panel del { background: color-mix(in srgb, var(--del) 20%, transparent); } .panel del::before { content: "− "; }
+.panel ins { background: color-mix(in srgb, var(--add) 20%, transparent); } .panel ins::before { content: "+ "; }
+.link { padding: 0; color: var(--vscode-textLink-foreground, var(--accent)); text-align: left; }
+.link:hover { text-decoration: underline; }
+.primary { margin-top: 10px; padding: 5px 12px; border-radius: 4px; color: var(--vscode-button-foreground, #fff); background: var(--vscode-button-background, #2467b0); }
+.close { position: absolute; top: 8px; right: 8px; width: 28px; height: 28px; font-size: 18px; }
+
+.status { display: flex; flex-wrap: wrap; gap: 2px 18px; padding: 4px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+.problem { color: var(--del); }
+.busy .status::before { content: "Updating…"; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.bar:has(.help) { position: relative; z-index: 5; }
+.kinds[hidden] { display: none; }
+/* On the Terraform tab references are the main thing, so the lines are solid and prominent. */
+.edge.ref:not(.added, .removed), .arrow.ref { --e: #5a6c86; --dash: none; }
+.panel.wide { width: min(460px, 50%); }
+.reason { margin-top: 16px; }
+.reason h3 { margin-top: 0; }
+.steps { margin: 0; padding: 0; list-style: none; }
+.panel .steps li { padding: 6px 0 8px; }
+.where { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; margin-bottom: 4px; }
+.step { display: inline-grid; place-items: center; min-width: 18px; height: 18px; border-radius: 9px; border: 1px solid var(--muted); font-size: 11px; }
+.steps li:last-child .step { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.snippet { container-type: inline-size; overflow-x: auto; border: 1px solid var(--line); border-radius: 4px; background: var(--vscode-textCodeBlock-background, var(--card)); }
+/* Rows grow with the longest one, so the highlight does not break off while scrolling. */
+.rows { width: max-content; min-width: 100%; padding-bottom: 4px; }
+.row { display: flex; padding-right: 10px; border-left: 3px solid transparent; font: 12px/1.55 var(--vscode-editor-font-family, monospace); }
+.row.hit { background: var(--vscode-editor-findMatchHighlightBackground, #ea5c0055); border-left-color: var(--mod); }
+/* The block header: whose code this is. Its line may be much higher in the file. */
+/* The resource name must be fully visible even when the code below it is scrolled sideways. */
+.row.title { position: sticky; left: 0; width: 100cqw; padding-top: 3px; padding-bottom: 3px; margin-bottom: 3px; border-bottom: 1px solid var(--line); font-weight: 700; }
+.row:first-child:not(.title) { margin-top: 4px; }
+.no { flex: none; min-width: 34px; padding-right: 10px; text-align: right; color: var(--muted); user-select: none; }
+/* VS Code itself gives every code element in a webview a grey background and padding. In a snippet only the row should have a background. */
+.panel .row code { padding: 0; border: 0; border-radius: 0; background: none; font: inherit; color: var(--ink); white-space: pre; tab-size: 2; }
+.panel .row.title code { white-space: pre-wrap; }
+.row.title:not(.hit) { background: color-mix(in srgb, var(--accent) 20%, var(--card)); }
+.panel details.code > summary { cursor: pointer; padding: 3px 0; color: var(--muted); }
+/* VS Code does not pass the editor's text colors to webviews, so there are two soft palettes of our own here.
+   Every color is readable on a normal row, on a header and on a highlighted row. */
+.snippet { --t-word: #d2aee4; --t-string: #e3b08c; --t-ref: #6fd3bd; --t-key: #9ccbf0; --t-value: #c0d6a4; --t-call: #dcd3a0; --t-comment: #b2b9c3; }
+body.vscode-light .snippet, body.vscode-high-contrast-light .snippet { --t-word: #7a2f98; --t-string: #8f3a14; --t-ref: #0a5c58; --t-key: #174f94; --t-value: #2f5f1c; --t-call: #6b4e00; --t-comment: #4d5560; }
+.t-word { color: var(--t-word); } .t-string { color: var(--t-string); } .t-ref { color: var(--t-ref); } .t-key { color: var(--t-key); } .t-value { color: var(--t-value); } .t-call { color: var(--t-call); } .t-comment { color: var(--t-comment); }
+.snippet + .plain, .inputs + .plain { margin-top: 4px; padding: 2px 0; }
+.panel dl.inputs dt { font: 12px var(--vscode-editor-font-family, monospace); }
+.panel dl.inputs dd { font: inherit; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+.inputs .value { font: 12px var(--vscode-editor-font-family, monospace); }
+.inputs small .link { color: var(--muted); font-size: 11px; }
+.part { color: var(--ink); }
+.panel li summary small { display: inline; margin-left: 4px; }

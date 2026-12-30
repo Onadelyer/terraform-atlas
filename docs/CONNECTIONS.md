@@ -1,0 +1,147 @@
+# How connections are derived
+
+The diagram reads only Terraform code. It does not connect to AWS and does not see real traffic. An arrow means "this is how it is configured in the code", not "requests are flowing here right now".
+
+## In short
+
+| Type | Appearance | What it means | Main source in the code |
+|---|---|---|---|
+| **Traffic** | Dark solid | One service passes requests to another | Target groups, API Gateway integrations, CloudFront origins, DNS |
+| **Events** | Pink dashed | A message, a trigger or a write to a queue | Subscriptions, event source mappings, EventBridge rules, DLQs |
+| **Data** | Blue solid | Work with a database, storage or a secret | IAM policies, environment variables, database security groups |
+| **Network access** | Grey dotted | The connection is allowed, but its purpose is unknown | Security group rules |
+
+An arrow starts at whoever initiates the interaction: application → database, queue → Lambda.
+
+## How an arrow appears
+
+1. **Finding references.** For every attribute we determine which resource it points to. References are traced through `var`, `local`, `output`, modules, `each.value` and `dynamic` blocks.
+2. **Choosing the type.** The type is set by the attribute or resource where the reference was found.
+3. **Translating into architecture.** Supporting resources disappear, and their connections pass to their owners. For example, the chain "listener → target group → Auto Scaling" becomes one arrow from the load balancer.
+
+`depends_on`, `count` and the `for_each` expression itself do not create connections.
+
+## Traffic
+
+| Connection | Where it comes from |
+|---|---|
+| Load Balancer → ECS, Auto Scaling | `target_group_arn` in the service, `target_group_arns` in the group, `aws_autoscaling_attachment` |
+| Load Balancer → EC2, Lambda | `aws_lb_target_group_attachment` |
+| Classic Load Balancer → EC2 | `instances` |
+| API Gateway → Lambda and others | `aws_api_gateway_integration`, `aws_apigatewayv2_integration` |
+| API Gateway → Lambda | Also `aws_lambda_permission` where `source_arn` points to the API |
+| CloudFront → S3, load balancer, API | `origin.domain_name` |
+| WAF → CloudFront, load balancer, API | `web_acl_id`, `aws_wafv2_web_acl_association` |
+| Route 53 → target | `aws_route53_record`: `alias.name` or `records` |
+| EKS → nodes, Fargate | `cluster_name` |
+| VPN, Transit Gateway, VPC peering | The corresponding connection resources |
+
+### Users and the Internet Gateway
+
+These arrows are not in the code; they are derived by rules:
+
+- **Public** services are CloudFront, API Gateway (unless private), AppSync, App Runner, Amplify, Global Accelerator, Elastic Beanstalk, and a load balancer that has no `internal` or has `internal = false`.
+- **A compute resource** is also public if it is in a public subnet and its security group is open to `0.0.0.0/0` or `::/0`.
+- If a public resource already receives traffic from another service, there is no arrow from users to it.
+- If the VPC has an Internet Gateway, the path goes through it.
+- WAF and Route 53 become an entry point if they pass traffic on.
+
+## Events
+
+| Connection | Where it comes from |
+|---|---|
+| SQS, Kinesis, DynamoDB, MSK, MQ → Lambda | `aws_lambda_event_source_mapping` |
+| SNS → subscriber | `aws_sns_topic_subscription` |
+| S3 → Lambda, SQS, SNS | `aws_s3_bucket_notification` |
+| EventBridge → target | `aws_cloudwatch_event_target` |
+| EventBridge Scheduler → target | `target.arn` |
+| EventBridge Pipes | `source` and `target` |
+| SQS → dead-letter queue | `redrive_policy` |
+| Lambda → dead-letter queue or result | `dead_letter_config`, `aws_lambda_function_event_invoke_config` |
+| Service → Lambda | `aws_lambda_permission`, `source_arn` |
+| Step Functions → services | References in `definition` |
+| Kinesis → Firehose | `kinesis_source_configuration` |
+| CodePipeline → CodeBuild | `ProjectName` in a stage |
+| Glue Workflow → Job, Crawler | `aws_glue_trigger` |
+
+When a service accesses a queue, topic, bus or stream through IAM or its configuration, that is also shown as an event.
+
+## Data
+
+An arrow appears if any of four signs is present:
+
+1. **IAM policy.** The service's role has a policy that mentions the resource. For example, the Lambda's role mentions `aws_dynamodb_table.receipts.arn`, so there is an arrow Lambda → DynamoDB. Standalone, inline and attached policies are checked, as well as `aws_iam_policy_document`.
+2. **Configuration.** A compute resource mentions a database or storage in its settings: environment variables, a launch template, a task definition.
+3. **The security group of a database or storage.** It admits the application's security group. The port is visible on the line.
+4. **A direct attribute.** RDS Proxy → database, primary database → replica, EC2 → EBS, Firehose → S3, Glue Crawler → S3.
+
+## Network access
+
+If security group B has an ingress rule whose source is security group A, all resources with group A get an arrow to all resources with group B. The port comes from the rule.
+
+`ingress` blocks, `aws_security_group_rule` and `aws_vpc_security_group_ingress_rule` are read.
+
+- If the target is a database or storage, the arrow becomes "Data".
+- If a load balancer has target groups, access arrows from it are hidden, because it sends requests only there.
+- Rules with IP ranges give no arrows. A port open to the internet only helps determine where the arrow from users goes.
+- Egress rules (`egress`) and network ACLs are not taken into account.
+
+## When there are several signs
+
+- **One direction, different types:** one arrow remains, with the more important type. The order is traffic, events, data, network access.
+- **Opposite directions:** the weaker arrow is removed. If a queue triggers a Lambda, there will be no reverse "Lambda reads the queue". If the types are the same, both remain.
+- **A collapsed frame:** the arrows of its contents go to the frame, and the number on the line shows how many were merged.
+
+## How to see the code of a connection
+
+Click an arrow. The panel shows the Terraform code that created it: the relevant line is highlighted with one line of context around it, and the block header is above, for example `resource "aws_lb" "public" {`.
+
+- **The steps are numbered** from the first mention of the resource to the line that creates the connection. There are several steps when the reference goes through variables, an `output`, a listener or a policy.
+- **Several reasons** are shown separately, the most important first.
+- **`file:line`** opens that place in the editor.
+- **Arrows from users and the Internet Gateway** have no direct reference, so the rule is described instead of code.
+- **A merged line** with a number has an expandable "Code" next to each connection.
+- **Passwords and tokens** written as text are replaced with `•••`.
+
+## Example: `examples/shop`
+
+| Arrow | Why it exists |
+|---|---|
+| Users → Internet Gateway → Load Balancer | The load balancer is public, and the VPC has a gateway |
+| Load Balancer → EC2 Auto Scaling | A shared target group |
+| EC2 Auto Scaling → RDS | The database's security group admits the application's group on port 5432 |
+| EC2 Auto Scaling → S3 | The bucket is mentioned in the IAM role's policy |
+| SQS → Lambda | Event source mapping |
+| Lambda → DynamoDB | The table is mentioned in the IAM role's policy |
+
+## Where the diagram can be wrong
+
+**Extra arrows**
+
+- **IAM:** actions are not analysed. `s3:GetObject` and `s3:PutObject` give the same arrow, and even `Deny` counts as a connection. Likewise, a service that only reads a queue may have an arrow to it.
+- **Permission does not mean use.** Excess access in a policy or security group gives an extra arrow.
+- **Complex `for` expressions:** a value is assumed to lead to any resource mentioned in the expression.
+
+**Missing arrows**
+
+- An address or ARN is written as text rather than as a reference to a resource.
+- A policy allows `*` or uses an AWS managed policy.
+- The connection exists only in the application code.
+- The resource was created in another Terraform project.
+- The module's code is unavailable: only what was passed to it is visible.
+- There are more than 400 resource pairs between two security groups. A message about this appears on the Terraform tab.
+
+## The Terraform tab
+
+The logic there is different: an arrow A → B means only that the code of resource A or its settings mentions B. It draws no conclusions about traffic or data.
+
+## Where this is in the code
+
+| What to change | File |
+|---|---|
+| Attributes that create a connection | `src/core/catalog.ts`: `link(...)`, `flows`, `links` |
+| Rules for security groups, IAM and configuration | `src/core/graph.ts`: `linkSecurityGroups`, `linkIam`, `linkReferences` |
+| Final type and hiding | `src/core/aws.ts`: `meaning`, `convert` |
+| Users and entry points | `src/core/aws.ts`: `entrances` |
+| Tracing references | `src/core/project.ts`: `trace` |
+| Code snippets in the panel | `src/core/snippet.ts` |
