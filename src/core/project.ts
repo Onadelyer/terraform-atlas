@@ -1,4 +1,5 @@
 import path from "node:path/posix";
+import { evaluate, type Value } from "./evaluate.ts";
 import { allExprs, attr, parseHcl, parseTfvars, SPLAT, type Block, type Expr, type Place, type Step } from "./hcl.ts";
 
 /** Where to read files from: disk, a git commit, or memory in tests. Paths always use `/`. */
@@ -48,7 +49,12 @@ export interface Project {
 }
 
 /** Where an expression is read. `block` is needed to expand `each.value`. */
-export interface Scope { module: Module; block?: Block }
+export interface Scope {
+  module: Module;
+  block?: Block;
+  /** Variables of the surrounding `for`: a known value, or the collection they walk over. */
+  vars?: Map<string, { value: Value } | { source: Expr; scope: Scope } | undefined>;
+}
 
 /** `trail`: the lines a reference passed through, from the place of mention to the resource itself. */
 export type Target = { trail: Place[] } & (
@@ -185,35 +191,56 @@ export function blockTargets(block: Block, module: Module): Target[] {
   return [...out.values()];
 }
 
+/** Any number of nested lists: what `flatten` removes. */
+const FLAT = Symbol("flat");
+type Tail = (Step | typeof FLAT)[];
+
+/** Functions that return the elements of their arguments in a different container. */
+const REGROUP = new Set(["concat", "flatten", "compact", "distinct", "toset", "tolist", "setunion", "setsubtract", "setintersection", "coalescelist", "slice", "sort", "reverse", "values"]);
+/** Functions that return one of their arguments unchanged. */
+const PASS = new Set(["try", "coalesce", "merge", "tomap", "one", "sensitive", "nonsensitive", "defaults"]);
+
 /** `tail` holds the steps not applied yet: for `local.net.private` we take only `private` from the object. */
-function trace(expr: Expr, scope: Scope, tail: Step[], seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
+function trace(expr: Expr, scope: Scope, tail: Tail, seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
+  const go = (e: Expr, next: Tail) => trace(e, scope, next, seen, out, trail);
+  const [head, ...rest] = tail;
   switch (expr.k) {
     case "lit": return;
-    case "tpl": for (const p of expr.parts) trace(p, scope, [], seen, out, trail); return;
+    case "tpl": for (const p of expr.parts) go(p, []); return;
     case "list": {
-      const at = tail[0];
-      if (typeof at === "number" && expr.items[at]) return trace(expr.items[at], scope, tail.slice(1), seen, out, trail);
-      const next = at === SPLAT || typeof at === "object" ? tail.slice(1) : tail;
-      for (const i of expr.items) trace(i, scope, next, seen, out, trail);
+      if (typeof head === "number" && expr.items[head]) return go(expr.items[head], rest);
+      const next = head === SPLAT || typeof head === "object" ? rest : tail;
+      for (const i of expr.items) go(i, next);
       return;
     }
     case "obj": {
-      const hit = typeof tail[0] === "string" ? expr.entries.find((e) => e.key.k === "lit" && String(e.key.v) === tail[0]) : undefined;
-      if (hit) return trace(hit.value, scope, tail.slice(1), seen, out, trail);
-      // All keys are known and the needed one is missing: the expression leads nowhere.
-      if (typeof tail[0] === "string" && expr.entries.length && expr.entries.every((e) => e.key.k === "lit")) return;
-      // A dynamic key `m[each.key]` may point to any entry.
-      const rest = typeof tail[0] === "object" || tail[0] === SPLAT ? tail.slice(1) : tail;
-      for (const e of expr.entries) trace(e.value, scope, rest, seen, out, trail);
+      if (head === FLAT) return go(expr, rest);
+      if (head === undefined || head === SPLAT || typeof head === "object") { for (const e of expr.entries) go(e.value, rest); return; }
+      const keyed = expr.entries.map((e) => ({ key: evaluate(e.key, scope), value: e.value }));
+      const hit = keyed.findLast((e) => e.key !== undefined && String(e.key) === String(head));
+      if (hit) return go(hit.value, rest);
+      // Only entries with an unknown key may be the one we need. When all keys are known, the expression leads nowhere.
+      for (const e of keyed) if (e.key === undefined) go(e.value, rest);
       return;
     }
-    case "call": for (const a of expr.args) trace(a, scope, tail, seen, out, trail); return;
-    case "cond": trace(expr.yes, scope, tail, seen, out, trail); trace(expr.no, scope, tail, seen, out, trail); return;
-    case "op": for (const a of expr.args) trace(a, scope, [], seen, out, trail); return;
-    case "opaque": for (const c of expr.children) trace(c, scope, [], seen, out, trail); return;
+    case "for": {
+      const over = { source: expr.source, scope };
+      const inner: Scope = { ...scope, vars: new Map([...(scope.vars ?? []), ...expr.names.map((n, i) => [n, i === expr.names.length - 1 ? over : undefined] as const)]) };
+      if (expr.test && evaluate(expr.test, inner) === false) return;
+      return trace(expr.body, inner, head === FLAT && !expr.key ? tail : rest, seen, out, trail);
+    }
+    case "call": return traceCall(expr.name, expr.args, tail, go, scope);
+    case "cond": {
+      const test = evaluate(expr.test, scope);
+      if (test !== false) go(expr.yes, tail);
+      if (test !== true) go(expr.no, tail);
+      return;
+    }
+    case "op": for (const a of expr.args) go(a, []); return;
+    case "opaque": for (const c of expr.children) go(c, []); return;
     case "access":
       traceIndexes(expr.steps, scope, seen, out, trail);
-      return trace(expr.base, scope, [...expr.steps, ...tail], seen, out, trail);
+      return go(expr.base, [...expr.steps, ...tail]);
     case "item":
       trail = [...trail, expr.at];
       traceIndexes(expr.steps, scope, seen, out, trail);
@@ -225,11 +252,27 @@ function trace(expr: Expr, scope: Scope, tail: Step[], seen: Set<string>, out: M
   }
 }
 
-function traceIndexes(steps: Step[], scope: Scope, seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
+/** Follows only what a function returns: `lookup(map, "arn")` leads to that one field, not to the whole map. */
+function traceCall(name: string, args: Expr[], tail: Tail, go: (e: Expr, tail: Tail) => void, scope: Scope): void {
+  const [first, second, third] = args, [head, ...rest] = tail;
+  const any: Tail = typeof head === "number" ? [SPLAT, ...rest] : tail;
+  if (name === "lookup" && first && second) {
+    const key = evaluate(second, scope);
+    go(first, [typeof key === "string" || typeof key === "number" ? key : SPLAT, ...tail]);
+    if (third) go(third, tail);
+  } else if (name === "element" && first) go(first, [SPLAT, ...tail]);
+  else if (name === "zipmap" && second) go(second, [SPLAT, ...rest]);
+  else if (name === "flatten" && first) go(first, any.length && any[0] !== FLAT ? [FLAT, ...(any[0] === SPLAT ? any.slice(1) : any)] : any);
+  else if (name === "keys" || name === "length" || name === "contains") return;
+  else if (REGROUP.has(name)) for (const a of args) go(a, any);
+  else for (const a of args) go(a, PASS.has(name) ? tail : []);
+}
+
+function traceIndexes(steps: Tail, scope: Scope, seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
   for (const s of steps) if (typeof s === "object") trace(s, scope, [], seen, out, trail);
 }
 
-function traceRef(root: string, steps: Step[], scope: Scope, seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
+function traceRef(root: string, steps: Tail, scope: Scope, seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
   const { module } = scope;
   const [first, second] = steps;
   // Several paths may lead to a resource. The first one is enough.
@@ -241,6 +284,11 @@ function traceRef(root: string, steps: Step[], scope: Scope, seen: Set<string>, 
     go();
   };
 
+  if (scope.vars?.has(root)) {
+    // A `for` variable means every element of the collection. A key is only a name.
+    const at = scope.vars.get(root);
+    return at && "source" in at ? trace(at.source, at.scope, [SPLAT, ...steps], seen, out, trail) : undefined;
+  }
   if (root === "var" && typeof first === "string") {
     return once(`var.${first}`, () => {
       const given = module.assigned.get(first);
@@ -256,7 +304,7 @@ function traceRef(root: string, steps: Step[], scope: Scope, seen: Set<string>, 
     const child = module.children.get(first);
     if (!child) return;
     // `module.a["x"].out` and `module.a.out` have the same shape of steps, so we check against the output names.
-    const isOutput = (s: Step, i: number) => i > 0 && typeof s === "string" && (child.opaque ? i === steps.length - 1 || !attr(child.call!, "for_each") : child.outputs.has(s));
+    const isOutput = (s: Tail[number], i: number) => i > 0 && typeof s === "string" && (child.opaque ? i === steps.length - 1 || !attr(child.call!, "for_each") : child.outputs.has(s));
     const at = steps.findIndex(isOutput);
     const output = at > 0 ? String(steps[at]) : "";
     if (child.opaque) { add(`${child.address}#${output}`, { kind: "module", module: child, output, trail }); return; }
@@ -272,5 +320,11 @@ function traceRef(root: string, steps: Step[], scope: Scope, seen: Set<string>, 
   }
   const key = root === "data" ? `data.${String(first)}.${String(second)}` : `${root}.${String(first)}`;
   const resource = module.resources.get(key);
+  // `time_sleep.this.triggers["name"]` only passes a value on after a pause.
+  const relay = resource?.type === "time_sleep" && steps.indexOf("triggers");
+  if (resource && relay && relay > 0) {
+    const e = attr(resource.block, "triggers");
+    return e && once(`${key}.triggers`, () => trace(e, { module, block: resource.block }, steps.slice(relay + 1), seen, out, trail));
+  }
   if (resource) add(resource.address, { kind: "resource", resource, trail });
 }

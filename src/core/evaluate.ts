@@ -35,8 +35,61 @@ export function evaluate(expr: Expr | undefined, scope: Scope, depth = 0): Value
     case "access": return along(expr.base, expr.steps, scope, depth);
     case "item": return common(expr.source, expr.steps, scope, depth);
     case "ref": return evalRef(expr.root, expr.steps, scope, depth);
+    case "for": return loop(expr, scope, depth);
     case "opaque": return undefined;
   }
+}
+
+function loop(expr: Extract<Expr, { k: "for" }>, scope: Scope, depth: number): Value | undefined {
+  const bind = (key: Value, value: Value): Scope => ({
+    ...scope, vars: new Map([...(scope.vars ?? []), ...expr.names.map((n, i) => [n, { value: i === expr.names.length - 1 ? value : key }] as const)]),
+  });
+  // A filter such as `if var.create` gives an answer even when the collection is unknown.
+  const outside = expr.test && evaluate(expr.test, scope, depth + 1);
+  if (outside === false) return expr.key ? {} : [];
+  const source = evaluate(expr.source, scope, depth + 1);
+  if (!source || typeof source !== "object") return undefined;
+  const list: Value[] = [], map: { [key: string]: Value } = {};
+  for (const [k, v] of Object.entries(source)) {
+    const at = bind(Array.isArray(source) ? Number(k) : k, v), keep = expr.test ? evaluate(expr.test, at, depth + 1) : true;
+    if (keep === undefined) return undefined;
+    if (!truthy(keep)) continue;
+    const value = evaluate(expr.body, at, depth + 1), key = expr.key ? evaluate(expr.key, at, depth + 1) : "";
+    if (value === undefined || key === undefined || key === null) return undefined;
+    if (expr.key) map[String(key)] = value; else list.push(value);
+  }
+  return expr.key ? map : list;
+}
+
+/** The expression behind `var.x`, `local.x` or `module.y.x`, if it can be reached without guessing. */
+export function follow(expr: Expr, scope: Scope): { expr: Expr; scope: Scope } {
+  let at = { expr, scope };
+  for (let i = 0; i < 40; i++) {
+    const { expr: e, scope: { module } } = at;
+    if (e.k !== "ref" || typeof e.steps[0] !== "string" || at.scope.vars?.has(e.root)) return at;
+    const [name, ...rest] = e.steps as [string, ...Step[]];
+    let next: Expr | undefined, from: Scope = { module }, steps = rest;
+    if (e.root === "var") {
+      const given = module.assigned.get(name);
+      next = given ?? module.variables.get(name);
+      if (given && module.parent) from = { module: module.parent, ...(module.call && { block: module.call }) };
+    } else if (e.root === "local") next = module.locals.get(name);
+    else if (e.root === "module" && typeof rest[0] === "string") {
+      const child = module.children.get(name);
+      next = child?.outputs.get(rest[0]);
+      if (child) from = { module: child };
+      steps = rest.slice(1);
+    }
+    while (next && steps.length) {
+      const [s, ...others] = steps;
+      const hit: Expr | undefined = next.k === "obj" ? next.entries.find((x) => x.key.k === "lit" && x.key.v === s)?.value : next.k === "list" && typeof s === "number" ? next.items[s] : undefined;
+      if (!hit && next.k === "ref") { next = { ...next, steps: [...next.steps, ...steps] }; break; }
+      [next, steps] = [hit, others];
+    }
+    if (!next) return at;
+    at = { expr: next, scope: from };
+  }
+  return at;
 }
 
 /** Text for a caption: unknown parts of a template become `*`. */
@@ -127,6 +180,10 @@ function common(source: Expr | undefined, steps: Step[], scope: Scope, depth: nu
 function evalRef(root: string, steps: Step[], scope: Scope, depth: number): Value | undefined {
   const { module } = scope;
   const [first, second] = steps;
+  if (scope.vars?.has(root)) {
+    const at = scope.vars.get(root);
+    return !at ? undefined : "value" in at ? walk(at.value, steps, (e) => evaluate(e, scope, depth + 1)) : common(at.source, steps, at.scope, depth + 1);
+  }
   if (typeof first !== "string") return undefined;
   if (root === "each") return first === "value" && scope.block ? common(attr(scope.block, "for_each"), steps.slice(1), { module }, depth + 1) : undefined;
   if (root === "var") {
@@ -154,7 +211,7 @@ function callFn(name: string, args: Expr[], ev: (e: Expr) => Value | undefined):
     return undefined;
   }
   // The length of a list is known even if its elements are not.
-  if (name === "length" && args[0]?.k === "list" && !args[0].items.some((i) => i.k === "opaque")) return args[0].items.length;
+  if (name === "length" && args[0]?.k === "list" && !args[0].items.some((i) => i.k === "opaque" || i.k === "for")) return args[0].items.length;
   const v = args.map(ev);
   if (v.includes(undefined)) return undefined;
   const [a, b, c] = v as Value[];
