@@ -31,14 +31,16 @@ export interface VNode {
   /** Containers merged with this one into a chain. */
   merged: string[];
   chips: Chip[];
-  /** How many types did not fit into the summary. */
+  /** How many types did not fit into the summary. For a "more" card: how many connections are not drawn. */
   extra: number;
   tally: Tally;
   files: string[];
   children: VNode[];
 }
 
-export interface VEdge { id: string; from: string; to: string; kind: EdgeKind; change?: Change; members: string[] }
+export interface VEdge { id: string; from: string; to: string; kind: EdgeKind; change?: Change; members: string[];
+  /** The frames mention each other: one line without a direction. It is not a cycle, because different resources inside are involved. */
+  both?: true }
 export interface View { roots: VNode[]; edges: VEdge[]; visible: number }
 
 const LIST_LIMIT = 12;
@@ -46,6 +48,8 @@ const LIST_LIMIT = 12;
 const CLOUD_LIMIT = 24;
 const limitOf = (id: string): number => (id === CLOUD ? CLOUD_LIMIT : LIST_LIMIT);
 const MAX_CHIPS = 4;
+/** More lines than this into a "more" card show nothing but their number. */
+const MORE_LINES = 5;
 const CAT_ORDER: Category[] = ["edge", "network", "compute", "messaging", "database", "storage", "security", "module", "monitoring", "other"];
 const KIND_ORDER: EdgeKind[] = ["traffic", "event", "data", "access", "ref"];
 
@@ -54,7 +58,10 @@ export class Tree {
   readonly kids = new Map<string, GNode[]>();
   private readonly leafCache = new Map<string, GNode[]>();
 
+  readonly lens: Lens;
+
   constructor(graph: Graph, lens: Lens) {
+    this.lens = lens;
     this.nodes = lens === "aws" ? graph.nodes : byModule(graph);
     for (const n of this.nodes.values()) {
       const key = n.parent && this.nodes.has(n.parent) ? n.parent : "";
@@ -134,12 +141,12 @@ const rank = (n: GNode): number => n.weight + changeBonus(n);
  */
 export function autoOpen(tree: Tree, budget: number): Set<string> {
   const open = new Set<string>();
-  let visible = tree.children("").length;
   const frontier = tree.children("").filter((c) => c.container);
   const cost = (id: string) => {
     const list = tree.children(id), leaves = list.filter((c) => !c.container).length;
-    return list.length - leaves + shownLeaves(leaves, limitOf(id));
+    return (tree.lens === "terraform" ? shownLeaves(list.length - leaves, limitOf(id)) : list.length - leaves) + shownLeaves(leaves, limitOf(id));
   };
+  let visible = cost("");
   const value = (c: GNode) => Math.max(rank(c), ...tree.inside(c.id).map(rank));
   // The cloud is always open: collapsed, it says nothing.
   const cloud = frontier.findIndex((c) => c.id === CLOUD);
@@ -179,6 +186,11 @@ export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph,
   const seat = new Map<string, string>();
   let visible = 0;
 
+  // Among equals, the busiest ones stay visible: the lines are the point of the diagram.
+  const degree = new Map<string, number>();
+  for (const e of graph.edges) if (state.kinds.includes(e.kind)) for (const id of [e.from, e.to]) degree.set(id, (degree.get(id) ?? 0) + 1);
+  const worth = (n: GNode): number => rank(n) + Math.min(60, 6 * [n, ...tree.inside(n.id)].reduce((s, x) => s + (degree.get(x.id) ?? 0), 0));
+
   const seatAll = (n: GNode, at: string) => { seat.set(n.id, at); for (const x of tree.inside(n.id)) seat.set(x.id, at); };
 
   const make = (n: GNode): VNode => {
@@ -207,20 +219,28 @@ export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph,
 
   const list = (parent: string, kids: GNode[]): VNode[] => {
     const leaves = kids.filter((k) => !k.container);
-    if (full.has(parent) || shownLeaves(leaves.length, limitOf(parent)) === leaves.length) return kids.map(make);
-    const keep = new Set([...leaves].sort((a, b) => rank(b) - rank(a) || order(a, b)).slice(0, limitOf(parent)));
-    const hidden = leaves.filter((l) => !keep.has(l));
+    // Many equal modules in a row are cut like a long list. The architecture always shows its networks and regions.
+    const frames = state.lens === "terraform" ? kids.filter((k) => k.container && !state.open[k.id]) : [];
+    const limit = limitOf(parent), cut = (list: GNode[]) => (full.has(parent) || shownLeaves(list.length, limit) === list.length ? [] :
+      [...list].sort((a, b) => worth(b) - worth(a) || order(a, b)).slice(limit));
+    const hidden = [...cut(leaves), ...cut(frames)], gone = new Set(hidden);
+    if (!hidden.length) return kids.map(make);
     const more = `more:${parent}`;
-    for (const h of hidden) seat.set(h.id, more);
+    for (const h of hidden) seatAll(h, more);
     visible++;
     return [
-      ...kids.filter((k) => k.container || keep.has(k)).map(make),
-      { id: more, kind: "more", title: `${hidden.length} more`, merged: [], chips: chipsOf(hidden).slice(0, MAX_CHIPS), extra: 0, tally: tally(hidden), files: [...new Set(hidden.map((h) => h.file))], children: [] },
+      ...kids.filter((k) => !gone.has(k)).map(make),
+      { id: more, kind: "more", title: `${hidden.length} more`, merged: [], chips: chipsOf(hidden.flatMap((h) => (h.container ? tree.leaves(h.id) : [h]))).slice(0, MAX_CHIPS), extra: 0, tally: tally(hidden.flatMap((h) => [h, ...tree.inside(h.id)])), files: [...new Set(hidden.flatMap((h) => [h, ...tree.inside(h.id)]).map((h) => h.file).filter(Boolean))], children: [] },
     ];
   };
 
-  const roots = list("", tree.children(""));
-  return { roots, edges: liftEdges(graph, state, tree, seat), visible };
+  const roots = list("", tree.children("")), edges = liftEdges(graph, state, tree, seat);
+  const ends = new Map<string, VEdge[]>();
+  for (const e of edges) for (const id of [e.from, e.to]) if (id.startsWith("more:")) ends.set(id, [...(ends.get(id) ?? []), e]);
+  const busy = new Map([...ends].filter(([, l]) => l.length > MORE_LINES)), dropped = new Set([...busy.values()].flat());
+  const count = (n: VNode): void => { if (busy.has(n.id)) n.extra = busy.get(n.id)!.reduce((s, e) => s + e.members.length, 0); n.children.forEach(count); };
+  roots.forEach(count);
+  return { roots, edges: edges.filter((e) => !dropped.has(e)), visible };
 }
 
 /** An end inside a collapsed container is lifted to it, and identical lines are merged. */
@@ -230,8 +250,9 @@ function liftEdges(graph: Graph, state: ViewState, tree: Tree, seat: Map<string,
     if (!state.kinds.includes(e.kind)) continue;
     const from = seat.get(e.from), to = seat.get(e.to);
     if (!from || !to || from === to || tree.ancestors(from).includes(to) || tree.ancestors(to).includes(from)) continue;
-    const id = `${from}→${to}`;
-    const hit = out.get(id);
+    const id = `${from}→${to}`, back = state.lens === "terraform" ? out.get(`${to}→${from}`) : undefined;
+    const hit = out.get(id) ?? back;
+    if (hit && hit === back) hit.both = true;
     if (!hit) { out.set(id, { id, from, to, kind: e.kind, members: [e.id], changes: new Set([e.change]) }); continue; }
     if (KIND_ORDER.indexOf(e.kind) < KIND_ORDER.indexOf(hit.kind)) hit.kind = e.kind;
     hit.members.push(e.id);

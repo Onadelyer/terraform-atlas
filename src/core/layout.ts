@@ -9,7 +9,7 @@ export interface PlacedEdge extends VEdge { points: Point[] }
 export interface Placed { nodes: PlacedNode[]; edges: PlacedEdge[]; width: number; height: number }
 
 /** An icon with a caption below it, as in draw.io. The node's frame is the icon itself, so lines attach to it. */
-export const ICON = 60, LABEL_W = 124, LABEL_H = 48;
+export const ICON = 60, LABEL_W = 124, LABEL_H = 52;
 const HEADER_H = 34, PAD = 20, GAP = 20, CLOSED_W = 216, CLOSED_H = 84, OVERHANG = (LABEL_W - ICON) / 2;
 
 // A CommonJS module arrives differently in Node and in an esbuild bundle.
@@ -35,11 +35,17 @@ const ROOT_OPTIONS: LayoutOptions = {
   "elk.layered.spacing.edgeNodeBetweenLayers": "16",
   "elk.layered.spacing.edgeEdgeBetweenLayers": "10",
 };
-const FRAME_OPTIONS: LayoutOptions = {
+const FRAME_OPTIONS = (n: VNode): LayoutOptions => ({
   "elk.padding": `[top=${HEADER_H + 8},left=${PAD},bottom=${PAD},right=${PAD}]`,
   "elk.nodeSize.constraints": "MINIMUM_SIZE",
-  "elk.nodeSize.minimum": `(${LABEL_W + 4 * PAD},${HEADER_H + ICON})`,
-};
+  "elk.nodeSize.minimum": `(${Math.max(LABEL_W + 4 * PAD, headerWidth(n))},${HEADER_H + ICON})`,
+});
+const HEADER_MAX = 420;
+/** The title of a frame must be readable: two subnets that differ only in the last word must not look the same. */
+function headerWidth({ node, title }: VNode): number {
+  const small = node?.subtitle ? Math.min(node.subtitle.length, 18) * 6 + 6 : 0;
+  return Math.min(HEADER_MAX, 66 + [node?.service, title].filter(Boolean).join(": ").length * 6.6 + (node?.count === undefined ? 0 : 26) + small);
+}
 /** Space for a caption: ELK will let neither neighbours nor lines into it. */
 const CAPTION = { labels: [{ text: " ", width: LABEL_W, height: LABEL_H - 2 }], layoutOptions: { "elk.nodeLabels.placement": "[H_CENTER, V_BOTTOM, OUTSIDE]" } };
 
@@ -73,7 +79,7 @@ export async function layout(view: View): Promise<Placed> {
   const packs = new Map<string, Piece>();
   const children = async (parent: string, list: VNode[]): Promise<ElkNode[]> => {
     const out = await Promise.all(list.filter((c) => tied.has(c.id)).map(async (n): Promise<ElkNode> =>
-      n.kind === "frame" ? { id: n.id, children: await children(n.id, n.children), layoutOptions: FRAME_OPTIONS } : { id: n.id, ...size(n), ...(n.kind !== "closed" && (n.id === USERS ? { ...CAPTION, layoutOptions: { ...CAPTION.layoutOptions, "elk.layered.layering.layerConstraint": "FIRST" } } : CAPTION)) }));
+      n.kind === "frame" ? { id: n.id, children: await children(n.id, n.children), layoutOptions: FRAME_OPTIONS(n) } : { id: n.id, ...size(n), ...(n.kind !== "closed" && (n.id === USERS ? { ...CAPTION, layoutOptions: { ...CAPTION.layoutOptions, "elk.layered.layering.layerConstraint": "FIRST" } } : CAPTION)) }));
     const loose = list.filter((c) => !tied.has(c.id));
     if (loose.length) {
       const id = `pack:${parent}`, p = pack(await Promise.all(loose.map(single)));
@@ -85,10 +91,10 @@ export async function layout(view: View): Promise<Placed> {
 
   /** One self-contained element together with everything inside it. */
   const single = async (n: VNode): Promise<Piece> => {
-    if (n.kind === "closed") return { w: CLOSED_W, h: CLOSED_H, boxes: new Map([[n.id, { x: 0, y: 0, w: CLOSED_W, h: CLOSED_H }]]), routes: new Map() };
+    if (n.kind === "closed") { const { width: w, height: h } = size(n); return { w, h, boxes: new Map([[n.id, { x: 0, y: 0, w, h }]]), routes: new Map() }; }
     if (n.kind !== "frame") return { w: LABEL_W, h: ICON + LABEL_H, boxes: new Map([[n.id, { x: OVERHANG, y: 0, w: ICON, h: ICON }]]), routes: new Map() };
     const inner = await arrange(n.id, n.children);
-    const w = Math.max(inner.w, LABEL_W) + 2 * PAD, h = inner.h + HEADER_H + 8 + PAD;
+    const w = Math.max(inner.w + 2 * PAD, LABEL_W + 2 * PAD, headerWidth(n)), h = inner.h + HEADER_H + 8 + PAD;
     const out: Piece = { w, h, boxes: new Map([[n.id, { x: 0, y: 0, w, h }]]), routes: new Map() };
     paste(out, inner, PAD, HEADER_H + 8);
     return out;
@@ -148,7 +154,7 @@ function pack(items: Piece[]): Piece {
 }
 
 function size(n: VNode): { width: number; height: number } {
-  return n.kind === "closed" ? { width: CLOSED_W, height: CLOSED_H } : { width: ICON, height: ICON };
+  return n.kind === "closed" ? { width: Math.max(CLOSED_W, n.chips.length * 58 + (n.extra ? 56 : 0), headerWidth(n)), height: CLOSED_H } : { width: ICON, height: ICON };
 }
 
 /** How much space a node really takes, including its caption. */

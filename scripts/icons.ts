@@ -1,6 +1,6 @@
 /** Generates src/webview/icons.ts with the outlines of only those shapes we use. */
 import { readFile, writeFile } from "node:fs/promises";
-import { GROUPS, ICONS, type GroupRef } from "../src/webview/icon-map.ts";
+import { FALLBACK, GROUPS, ICONS, type GroupRef } from "../src/webview/icon-map.ts";
 import { readStencils, type Tag } from "./stencils.ts";
 
 const [bundle] = process.argv.slice(2);
@@ -20,7 +20,7 @@ function segment({ name, attrs: a }: Tag): string {
 }
 
 const groups: GroupRef[] = Object.values(GROUPS);
-const wanted = [...new Set([...Object.values(ICONS).map((i) => i.shape), ...groups.flatMap((g) => g.icon ?? [])])].sort();
+const wanted = [...new Set([...Object.values(ICONS).map((i) => i.shape), ...groups.flatMap((g) => g.icon ?? []), ...FALLBACK])].sort();
 const missing = wanted.filter((w) => !shapes.has(w));
 if (missing.length) throw new Error(`Shapes missing from draw.io: ${missing.join(", ")}`);
 const lines = wanted.map((name) => {

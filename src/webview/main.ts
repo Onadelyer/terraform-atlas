@@ -6,7 +6,7 @@ import type { Compare, FromView, ToView, Version } from "../host/protocol.ts";
 import { Camera } from "./camera.ts";
 import { highlight } from "./highlight.ts";
 import { h, s } from "./dom.ts";
-import { GROUPS, ICONS, type GroupRef } from "./icon-map.ts";
+import { FALLBACK, GROUPS, ICONS, type GroupRef } from "./icon-map.ts";
 import { SHAPES } from "./icons.ts";
 import "./style.css";
 
@@ -210,7 +210,7 @@ function nodeElement(n: SceneNode): HTMLElement {
 
 function moreElement(n: SceneNode): HTMLElement {
   return h("button", { class: "card more", title: "Show the full list", on: { click: () => command({ type: "more", parent: n.parent }) } },
-    h("span", { class: "pile" }, "•••"), h("span", { class: "caption" }, h("b", {}, n.title)), tallyMarks(n));
+    h("span", { class: "pile" }, "•••"), h("span", { class: "caption" }, h("b", {}, n.title), n.extra > 0 && h("small", {}, `${n.extra} connections`)), tallyMarks(n));
 }
 
 /** A resource: an AWS icon with a caption below it. */
@@ -222,8 +222,8 @@ function iconElement(n: SceneNode): HTMLElement {
   const [main, second] = aws && d.service ? [d.service, n.title] : [n.title, d.service];
   const hint = [[d.service, n.title].filter(Boolean).join(": ") + times, d.subtitle, !aws && d.count === "?" ? "The count will be known after terraform plan" : ""].filter(Boolean).join("\n");
   const el = h("div", { class: `card${users ? " users" : ""}${d.change ? ` changed ${d.change}` : ""}`, role: "button", tabindex: 0, "data-id": n.id, title: hint, "aria-label": `${d.service} ${n.title}${times}` },
-    icon(d.type, d.short, 60),
-    h("span", { class: "caption" }, h("b", {}, breakable(main + times)), second && h("small", {}, breakable(second))),
+    icon(d.type, 60),
+    h("span", { class: `caption${(main + times).length > 20 ? " long" : ""}` }, h("b", {}, breakable(main + times)), second && h("small", {}, breakable(second))),
     d.change && h("span", { class: `mark ${d.change}`, title: CHANGE[d.change].label }, CHANGE[d.change].sign));
   el.addEventListener("click", pick);
   el.addEventListener("dblclick", () => openCode(n));
@@ -250,8 +250,8 @@ function groupElement(n: SceneNode): HTMLElement {
     !hollow && !fixed && h("button", { class: "toggle", "aria-expanded": open, title: open ? "Collapse" : "Expand", "aria-label": `${open ? "Collapse" : "Expand"} ${n.title}`, on: { click: (e: Event) => { e.stopPropagation(); toggle(); } } }, open ? "−" : "+"));
   const kind = ["aws_subnet", "aws_default_subnet"].includes(d.type) ? "subnet" : d.virtual ? "virtual" : "solid";
   const el = h("div", { class: `${open ? "frame" : "card closed"} ${fixed ? "cloud" : kind}${d.tone ? ` ${d.tone}` : ""}${d.change ? ` changed ${d.change}` : ""}`, "data-id": n.id }, head,
-    !open && (hollow ? h("p", { class: "hollow" }, "No resources") : h("div", { class: "chips" }, ...n.chips.map((c) =>
-      h("button", { class: "chip", title: `${c.label}: ${c.count}. Click to open the path to them`, "aria-label": `${c.label}: ${c.count}`, on: { click: (e: Event) => { e.stopPropagation(); command({ type: "reveal", ids: c.ids }); } } }, icon(c.type, c.short, 24), `×${c.count}`)),
+    !open && (hollow ? h("p", { class: "hollow" }, d.usedBy?.length ? `Used by ${d.usedBy.join(", ")}` : "No resources") : h("div", { class: "chips" }, ...n.chips.map((c) =>
+      h("button", { class: "chip", title: `${c.label}: ${c.count}. Click to open the path to them`, "aria-label": `${c.label}: ${c.count}`, on: { click: (e: Event) => { e.stopPropagation(); command({ type: "reveal", ids: c.ids }); } } }, icon(c.type, 24), `×${c.count}`)),
       n.extra > 0 && h("span", { class: "chip" }, `+${n.extra}`))));
   el.style.setProperty("--tone", look.color);
   if (fixed) return el;
@@ -278,9 +278,9 @@ function glyph(shape: string, color: string, size: number, inset = 0): SVGSVGEle
   return s("svg", { width: size, height: size, viewBox: `${(w - k) / 2} ${(high - k) / 2} ${k} ${k}`, "aria-hidden": "true" }, s("path", { d, fill: color }));
 }
 
-function icon(type: string, short: string, size: number): Element {
+function icon(type: string, size: number): Element {
   const ref = ICONS[type];
-  if (!ref) return h("span", { class: "icon unknown", style: `width:${size}px;height:${size}px;font-size:${size / 3.6}px`, "aria-hidden": "true" }, short || "•");
+  if (!ref) return h("span", { class: "icon unknown", style: `width:${size}px;height:${size}px;font-size:${size / 3.6}px`, "aria-hidden": "true" }, glyph(type === "module" ? FALLBACK[1]! : FALLBACK[0]!, "#fff", size, 0.18));
   if (!ref.tile) return h("span", { class: "icon" }, glyph(ref.shape, ref.color, size));
   return h("span", { class: "icon", style: `background:${ref.color}` }, glyph(ref.shape, "#fff", size, 0.1));
 }
@@ -298,11 +298,12 @@ function drawEdges(sc: Scene): void {
   lines.setAttribute("width", String(sc.width));
   lines.setAttribute("height", String(sc.height));
   const defs = s("defs", {}, ...ARROWS.map((k) => s("marker", { id: `arrow-${k}`, class: `arrow ${k}`, viewBox: "0 0 10 8", refX: 10, refY: 4, markerWidth: 10, markerHeight: 8, markerUnits: "userSpaceOnUse", orient: "auto" }, s("path", { d: "M0 0 10 4 0 8 2.5 4z" }))));
+  const taken: { x: number; y: number }[] = [];
   lines.replaceChildren(defs, ...sc.edges.map((e) => {
     const d = route(e.points), look = e.change === "added" || e.change === "removed" ? e.change : e.kind;
-    const mid = middle(e.points);
+    const mid = e.members.length > 1 ? middle(e.points, taken) : { x: 0, y: 0 };
     const g = s("g", { class: `edge ${e.kind}${e.change ? ` ${e.change}` : ""}`, "data-id": e.id },
-      s("path", { class: "hit", d }), s("path", { class: "line", d, "marker-end": `url(#arrow-${look})` }),
+      s("path", { class: "hit", d }), s("path", { class: "line", d, ...(!e.both && { "marker-end": `url(#arrow-${look})` }) }),
       e.members.length > 1 && s("g", { class: "many", transform: `translate(${mid.x} ${mid.y})` }, s("circle", { r: 9 }), s("text", { dy: 4 }, String(e.members.length))),
       s("title", {}, edgeTitle(e)));
     g.addEventListener("click", (ev) => { ev.stopPropagation(); select({ kind: "edge", id: e.id }); });
@@ -325,10 +326,14 @@ function route(p: { x: number; y: number }[]): string {
   return p.map((q, i) => `${i ? "L" : "M"}${q.x} ${q.y}`).join("");
 }
 
-function middle(p: { x: number; y: number }[]): { x: number; y: number } {
+/** A place for the number on a line, where it does not cover another number. */
+function middle(p: { x: number; y: number }[], taken: { x: number; y: number }[]): { x: number; y: number } {
   const seg = p.slice(1).map((b, i) => ({ a: p[i]!, b, l: Math.hypot(b.x - p[i]!.x, b.y - p[i]!.y) }));
   const long = seg.reduce((m, x) => (x.l > m.l ? x : m), seg[0]!);
-  return { x: (long.a.x + long.b.x) / 2, y: (long.a.y + long.b.y) / 2 };
+  const spots = [.5, .4, .6, .3, .7, .2, .8].map((t) => ({ x: long.a.x + (long.b.x - long.a.x) * t, y: long.a.y + (long.b.y - long.a.y) * t }));
+  const spot = spots.find((s) => taken.every((o) => Math.hypot(s.x - o.x, s.y - o.y) > 20)) ?? spots[0]!;
+  taken.push(spot);
+  return spot;
 }
 
 // Selection

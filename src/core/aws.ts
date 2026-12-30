@@ -26,6 +26,9 @@ export interface AwsGraph extends Graph {
   alias: Map<string, string>;
 }
 
+/** At least this many equal regions become one frame. */
+const REGIONS = 3;
+
 /** `split`: stacks the person asked to see item by item. */
 export function awsGraph(source: Graph, split: ReadonlySet<string> = new Set()): AwsGraph {
   const nodes = new Map<string, GNode>(), into = new Map<string, string>();
@@ -79,6 +82,17 @@ export function awsGraph(source: Graph, split: ReadonlySet<string> = new Set()):
     const zone = nodes.get(lookup(s) ?? "");
     if (zone && zone.id !== n.parent && zone.id !== n.id && !(zone.usedBy ??= []).includes(n.service)) zone.usedBy.push(n.service);
   }
+  for (const list of sameRegions(nodes, convert(source, nodes, lookup))) {
+    const [first, ...others] = list as [Map<string, GNode>, ...Map<string, GNode>[]];
+    const region = first.get("")!, id = `stack:${region.id}`, names = list.map((r) => r.get("")!.title);
+    if (split.has(id)) continue;
+    absorb({ ...plain(region), id, service: "", title: `${list.length} regions with the same setup`, subtitle: names.join(", ") }, list.map((r) => r.get("")!));
+    for (const [key, n] of first) if (key) {
+      absorb({ ...n, title: n.title.replaceAll(region.title, "").replace(/[ _-]+$/, "").trim() }, others.map((r) => r.get(key)!));
+    }
+    for (const n of nodes.values()) if (n.parent === region.id) n.parent = id;
+  }
+
   let edges = convert(source, nodes, lookup);
   // Identical resources with identical neighbours: one icon with a number.
   const around = new Map<string, string[]>();
@@ -112,6 +126,43 @@ export function awsGraph(source: Graph, split: ReadonlySet<string> = new Set()):
   const alias = new Map<string, string>();
   for (const id of into.keys()) { const at = lookup(id); if (at) alias.set(id, at); }
   return { ...source, nodes, edges, notes, alias };
+}
+
+/**
+ * Regions with the same resources and the same connections, for example a security baseline switched on everywhere.
+ * Each group lists its regions as "place inside the region" → node.
+ */
+function sameRegions(nodes: Map<string, GNode>, edges: GEdge[]): Map<string, GNode>[][] {
+  const regions = [...nodes.values()].filter((n) => n.type === "region");
+  if (regions.length < REGIONS) return [];
+  const home = new Map<string, { region: GNode; key: string }>();
+  const parts = regions.map((region) => {
+    const inside = new Map([["", region]]);
+    const walk = (parent: string, path: string) => {
+      const seen = new Map<string, number>();
+      for (const n of [...nodes.values()].filter((x) => x.parent === parent).sort((a, b) => (a.id.replaceAll(region.title, "") < b.id.replaceAll(region.title, "") ? -1 : 1))) {
+        const name = `${path}/${n.type}:${n.title.replaceAll(region.title, "")}`, i = seen.get(name) ?? 0;
+        seen.set(name, i + 1);
+        inside.set(`${name}#${i}`, n);
+        home.set(n.id, { region, key: `${name}#${i}` });
+        walk(n.id, `${name}#${i}`);
+      }
+    };
+    walk(region.id, "");
+    return inside;
+  });
+  const lines = new Map<GNode, string[]>();
+  for (const e of edges) {
+    const a = home.get(e.from), b = home.get(e.to);
+    const end = (x: typeof a, id: string, self: GNode) => (x?.region === self ? x.key : id);
+    for (const region of new Set([a?.region, b?.region])) if (region) lines.set(region, [...(lines.get(region) ?? []), `${end(a, e.from, region)}→${end(b, e.to, region)} ${e.kind}`]);
+  }
+  const groups = new Map<string, Map<string, GNode>[]>();
+  for (const p of parts) {
+    const region = p.get("")!, sign = JSON.stringify([region.change, [...p].map(([k, n]) => [k, n.count, n.change, n.tone]), (lines.get(region) ?? []).sort()]);
+    if (p.size > 1) groups.set(sign, [...(groups.get(sign) ?? []), p]);
+  }
+  return [...groups.values()].filter((g) => g.length >= REGIONS);
 }
 
 function belongs(n: GNode, linked: Set<string>): boolean {
