@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { awsGraph, CLOUD, type AwsGraph } from "../src/core/aws.ts";
 import { buildView, initialState } from "../src/core/view.ts";
-import { graphOf } from "./helpers.ts";
+import type { EdgeKind } from "../src/core/catalog.ts";
+import { Session } from "../src/core/session.ts";
+import { graphOf, shop } from "./helpers.ts";
 
 const aws = async (code: string): Promise<AwsGraph> => awsGraph(await graphOf(code));
 const lines = (g: AwsGraph): string[] => g.edges.map((e) => `${e.from} ${e.kind} ${e.to}`).sort();
@@ -123,7 +125,25 @@ test("Terraform tab: mentions in both directions are one line", async () => {
   const g = await graphOf(`
 resource "aws_sns_topic" "a" { display_name = aws_sqs_queue.b.name }
 resource "aws_sqs_queue" "b" { policy = aws_sns_topic.a.arn }`);
-  const { edges } = buildView({ ...g, edges: g.refs }, { ...initialState(), lens: "terraform", kinds: ["ref"] });
+  const { edges } = buildView({ ...g, edges: g.refs }, { ...initialState(), lens: "terraform" });
   assert.equal(edges.length, 1);
   assert.equal(edges[0]!.both, true);
+});
+
+test("choosing which lines to show moves nothing", async () => {
+  for (const [graph, budget] of [[await shop(), 40], [await shop(), 5]] as const) {
+    const s = new Session(graph, budget), all = await s.scene();
+    for (const kinds of [["traffic"], ["event"], ["data", "access"], []] as EdgeKind[][]) {
+      s.apply({ type: "kinds", kinds });
+      const some = await s.scene();
+      assert.deepEqual(some.nodes, all.nodes);
+      assert.deepEqual([some.width, some.height], [all.width, all.height]);
+      assert.ok(some.edges.every((e) => kinds.includes(e.kind) && e.members.every((m) => kinds.includes(m.kind))));
+      for (const e of some.edges) assert.deepEqual(e.points, all.edges.find((x) => x.id === e.id)!.points);
+      const want = all.edges.filter((e) => e.members.some((m) => kinds.includes(m.kind))).map((e) => e.id);
+      assert.deepEqual(some.edges.map((e) => e.id), want);
+    }
+    s.apply({ type: "kinds", kinds: all.kinds });
+    assert.deepEqual(await s.scene(), all);
+  }
 });
