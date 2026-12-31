@@ -54,10 +54,14 @@ export interface Scope {
   block?: Block;
   /** Variables of the surrounding `for`: a known value, or the collection they walk over. */
   vars?: Map<string, { value: Value } | { source: Expr; scope: Scope } | undefined>;
+  /** Which copy of `block` we are in: the values of `count.index` and `each.key`. */
+  copy?: { index?: number; key?: string };
 }
 
 /** `trail`: the lines a reference passed through, from the place of mention to the resource itself. */
-export type Target = { trail: Place[] } & (
+export type Target = { trail: Place[];
+  /** Which copies of a repeated resource are mentioned: `aws_subnet.a[0]`. Nothing means all of them. */
+  picks?: string[] } & (
   | { kind: "resource"; resource: Resource }
   | { kind: "module"; module: Module; output: string });
 
@@ -208,7 +212,12 @@ function trace(expr: Expr, scope: Scope, tail: Tail, seen: Set<string>, out: Map
     case "lit": return;
     case "tpl": for (const p of expr.parts) go(p, []); return;
     case "list": {
-      if (typeof head === "number" && expr.items[head]) return go(expr.items[head], rest);
+      if (typeof head === "number" && expr.items[head]) {
+        const item = expr.items[head];
+        // Before Terraform 0.12, `[aws_subnet.a.*.id]` was the list itself, so the index belongs to it.
+        const old = !rest.length && expr.items.length === 1 && item.k === "ref" && item.steps.includes(SPLAT);
+        return go(item, old ? tail : rest);
+      }
       const next = head === SPLAT || typeof head === "object" ? rest : tail;
       for (const i of expr.items) go(i, next);
       return;
@@ -240,16 +249,32 @@ function trace(expr: Expr, scope: Scope, tail: Tail, seen: Set<string>, out: Map
     case "opaque": for (const c of expr.children) go(c, []); return;
     case "access":
       traceIndexes(expr.steps, scope, seen, out, trail);
-      return go(expr.base, [...expr.steps, ...tail]);
+      return go(expr.base, [...settle(expr.steps, scope), ...tail]);
     case "item":
       trail = [...trail, expr.at];
       traceIndexes(expr.steps, scope, seen, out, trail);
-      return trace(expr.source, scope, [SPLAT, ...expr.steps, ...tail], seen, out, trail);
+      return trace(expr.source, scope, [SPLAT, ...settle(expr.steps, scope), ...tail], seen, out, trail);
     case "ref":
       trail = [...trail, expr.at];
       traceIndexes(expr.steps, scope, seen, out, trail);
-      return traceRef(expr.root, [...expr.steps, ...tail], scope, seen, out, trail);
+      return traceRef(expr.root, [...settle(expr.steps, scope), ...tail], scope, seen, out, trail);
   }
+}
+
+/** Computes indexes while we still know where they were written: `count.index` means nothing in another block. */
+function settle(steps: Step[], scope: Scope): Step[] {
+  return steps.map((s) => {
+    const v = typeof s === "object" ? evaluate(s, scope) : undefined;
+    return typeof v === "string" || typeof v === "number" ? v : s;
+  });
+}
+
+/** The copy that the steps after a resource or an output lead to: `[0].id`, `["a"].id` or `[*].id` with an index at the end. */
+function pickOf(steps: Tail, keyed: boolean): string | undefined {
+  const [first, ...rest] = steps;
+  if (typeof first === "number" || (keyed && typeof first === "string")) return String(first);
+  const later = first === SPLAT ? rest.find((s) => typeof s === "number") : undefined;
+  return later === undefined ? undefined : String(later);
 }
 
 /** Follows only what a function returns: `lookup(map, "arn")` leads to that one field, not to the whole map. */
@@ -260,8 +285,10 @@ function traceCall(name: string, args: Expr[], tail: Tail, go: (e: Expr, tail: T
     const key = evaluate(second, scope);
     go(first, [typeof key === "string" || typeof key === "number" ? key : SPLAT, ...tail]);
     if (third) go(third, tail);
-  } else if (name === "element" && first) go(first, [SPLAT, ...tail]);
-  else if (name === "zipmap" && second) go(second, [SPLAT, ...rest]);
+  } else if (name === "element" && first) {
+    const at = second && evaluate(second, scope);
+    go(first, [typeof at === "number" ? at : SPLAT, ...tail]);
+  } else if (name === "zipmap" && second) go(second, [SPLAT, ...rest]);
   else if (name === "flatten" && first) go(first, any.length && any[0] !== FLAT ? [FLAT, ...(any[0] === SPLAT ? any.slice(1) : any)] : any);
   else if (name === "keys" || name === "length" || name === "contains") return;
   else if (REGROUP.has(name)) for (const a of args) go(a, any);
@@ -275,8 +302,13 @@ function traceIndexes(steps: Tail, scope: Scope, seen: Set<string>, out: Map<str
 function traceRef(root: string, steps: Tail, scope: Scope, seen: Set<string>, out: Map<string, Target>, trail: Place[]): void {
   const { module } = scope;
   const [first, second] = steps;
-  // Several paths may lead to a resource. The first one is enough.
-  const add = (key: string, t: Target) => { if (!out.has(key)) out.set(key, t); };
+  // Several paths may lead to a resource. The first one is enough, but each may mention another copy.
+  const add = (key: string, t: Target, pick: string | undefined) => {
+    const hit = out.get(key);
+    if (!hit) out.set(key, { ...t, ...(pick !== undefined && { picks: [pick] }) });
+    else if (pick === undefined) delete hit.picks;
+    else if (hit.picks && !hit.picks.includes(pick)) hit.picks.push(pick);
+  };
   const once = (key: string, go: () => void) => {
     const id = `${module.address}|${key}|${steps.map((s) => (typeof s === "object" ? "?" : String(s))).join(".")}`;
     if (seen.has(id)) return;
@@ -307,7 +339,7 @@ function traceRef(root: string, steps: Tail, scope: Scope, seen: Set<string>, ou
     const isOutput = (s: Tail[number], i: number) => i > 0 && typeof s === "string" && (child.opaque ? i === steps.length - 1 || !attr(child.call!, "for_each") : child.outputs.has(s));
     const at = steps.findIndex(isOutput);
     const output = at > 0 ? String(steps[at]) : "";
-    if (child.opaque) { add(`${child.address}#${output}`, { kind: "module", module: child, output, trail }); return; }
+    if (child.opaque) { add(`${child.address}#${output}`, { kind: "module", module: child, output, trail }, pickOf(steps.slice(at + 1), false)); return; }
     const e = child.outputs.get(output);
     if (e) once(`module.${first}.${output}`, () => trace(e, { module: child }, steps.slice(at + 1), seen, out, trail));
     return;
@@ -316,7 +348,7 @@ function traceRef(root: string, steps: Tail, scope: Scope, seen: Set<string>, ou
     const each = root === "each" && scope.block && attr(scope.block, "for_each");
     // A map key is only a name. It is a reference only in `toset([aws_x.y.id])`.
     if (each && first === "key" && !(each.k === "call" && each.name === "toset")) return;
-    return each ? once("each", () => trace(each, scope, first === "value" ? [SPLAT, ...steps.slice(1)] : [], seen, out, trail)) : undefined;
+    return each ? once("each", () => trace(each, scope, first === "value" ? [scope.copy?.key !== undefined && each.k !== "call" ? scope.copy.key : SPLAT, ...steps.slice(1)] : [], seen, out, trail)) : undefined;
   }
   const key = root === "data" ? `data.${String(first)}.${String(second)}` : `${root}.${String(first)}`;
   const resource = module.resources.get(key);
@@ -326,5 +358,5 @@ function traceRef(root: string, steps: Tail, scope: Scope, seen: Set<string>, ou
     const e = attr(resource.block, "triggers");
     return e && once(`${key}.triggers`, () => trace(e, { module, block: resource.block }, steps.slice(relay + 1), seen, out, trail));
   }
-  if (resource) add(resource.address, { kind: "resource", resource, trail });
+  if (resource) add(resource.address, { kind: "resource", resource, trail }, pickOf(steps.slice(root === "data" ? 2 : 1), !!attr(resource.block, "for_each")));
 }

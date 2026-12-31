@@ -139,7 +139,7 @@ EventBridge Pipes between SQS, Kinesis, DynamoDB, Lambda and others. Code: [`exa
 
 ## 22-multi-region-baseline
 
-An account security baseline repeated in 17 regions; 16 equal ones are shown as one frame. Code: [`examples/github/22-multi-region-baseline/examples/simple`](github/22-multi-region-baseline/examples/simple). [Terraform tab](images/22-multi-region-baseline-terraform.png)
+An account security baseline repeated in 17 regions. Code: [`examples/github/22-multi-region-baseline/examples/simple`](github/22-multi-region-baseline/examples/simple). [Terraform tab](images/22-multi-region-baseline-terraform.png)
 
 [![22-multi-region-baseline](images/22-multi-region-baseline.png)](images/22-multi-region-baseline.png)
 

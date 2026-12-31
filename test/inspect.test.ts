@@ -17,12 +17,9 @@ test("a load balancer consists of a main block and two supporting ones", async (
   assert.deepEqual(members, []);
 });
 
-test("merged subnets are equal, and users have no code", async () => {
+test("a part of a repeated resource shows its block, and users have no code", async () => {
   const g = await shop(), s = new Session(g, 40);
-  const zone = (await s.scene()).nodes.find((n) => n.data?.service === "Public subnet")!;
-  const { main, members } = s.inspect(zone.id);
-  assert.equal(main, undefined);
-  assert.deepEqual(members.map((m) => m.id.split(".").at(-1)), ["public_a", "public_b"]);
+  assert.match(s.inspect("module.app.aws_instance.worker[1]").main!.snippet.lines[0]!, /"aws_instance" "worker"/);
   assert.equal(s.inspect("module:module.app").main!.snippet.lines[0], 'module "app" {');
   assert.deepEqual(s.inspect("users"), { parts: [], members: [] });
 });
@@ -33,7 +30,7 @@ test("a variable's value and the line where it is set", async () => {
   assert.equal(env.value, "prod");
   assert.equal(env.at!.path, "main.tf");
   assert.equal(nets.value, undefined);
-  assert.deepEqual(nets.links.map((l) => l.label), ["Public subnet"], "two zones are one frame on the diagram");
+  assert.deepEqual(nets.links.map((l) => l.label), ["Public subnet a", "Public subnet b"]);
   const vpc = open(await shop(), "module.network.aws_vpc.main");
   assert.equal(input(vpc.main, "var.vpc_cidr")!.value, "10.0.0.0/16");
 });

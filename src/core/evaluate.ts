@@ -185,6 +185,14 @@ function evalRef(root: string, steps: Step[], scope: Scope, depth: number): Valu
     return !at ? undefined : "value" in at ? walk(at.value, steps, (e) => evaluate(e, scope, depth + 1)) : common(at.source, steps, at.scope, depth + 1);
   }
   if (typeof first !== "string") return undefined;
+  if (root === "count") return first === "index" ? scope.copy?.index : undefined;
+  if (root === "each" && scope.copy?.key !== undefined && scope.block) {
+    const { key } = scope.copy, from = attr(scope.block, "for_each");
+    if (first === "key") return key;
+    const all = evaluate(from, { module }, depth + 1);
+    if (Array.isArray(all)) return key;
+    return all ? walk(all, [key, ...steps.slice(1)], (e) => evaluate(e, scope, depth + 1)) : along(from, [key, ...steps.slice(1)], { module }, depth + 1);
+  }
   if (root === "each") return first === "value" && scope.block ? common(attr(scope.block, "for_each"), steps.slice(1), { module }, depth + 1) : undefined;
   if (root === "var") {
     const given = module.assigned.get(first);

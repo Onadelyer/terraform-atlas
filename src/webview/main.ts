@@ -267,7 +267,7 @@ function groupLook(type: string, tone: "public" | "private" | undefined): GroupR
   if (type === "aws_rds_cluster") return GROUPS.aurora;
   if (type === "region") return GROUPS.region;
   if (tone) return GROUPS[tone];
-  return type.endsWith("subnet") || type === "tier" ? GROUPS.subnet : GROUPS.plain;
+  return /subnets?$/.test(type) ? GROUPS.subnet : GROUPS.plain;
 }
 
 /** A single-color draw.io shape. */
@@ -550,8 +550,7 @@ function panelBody(): (Node | string)[] | undefined {
     d.members !== undefined && section(`Inside: ${d.members.length}`, list(d.members.map((m) => {
       const about = [m.service, m.facts].filter(Boolean).join(" · "), b = members.find((x) => x.id === m.id);
       return b ? foldedBlock(b, m.title, about) : h("li", {}, m.title, h("small", {}, about));
-    })),
-      n.id.startsWith("stack:") && h("button", { class: "plain", on: { click: () => { selected = undefined; command({ type: "split", id: n.id }); } } }, "Show each one separately")),
+    }))),
   ]);
 }
 

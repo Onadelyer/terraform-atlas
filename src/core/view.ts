@@ -1,6 +1,6 @@
 import path from "node:path/posix";
 import type { Category, EdgeKind } from "./catalog.ts";
-import { CLOUD } from "./aws.ts";
+import { CLOUD, GROUP } from "./aws.ts";
 import type { Change, GNode, Graph } from "./graph.ts";
 
 export type Lens = "aws" | "terraform";
@@ -12,13 +12,11 @@ export interface ViewState {
   open: Record<string, boolean>;
   /** Containers whose full list is shown. */
   full: string[];
-  /** Stacks of identical resources shown item by item. */
-  split: string[];
   kinds: EdgeKind[];
 }
 
 export const DEFAULT_KINDS: EdgeKind[] = ["traffic", "event", "access", "data"];
-export const initialState = (budget = 40): ViewState => ({ lens: "aws", budget, open: {}, full: [], split: [], kinds: [...DEFAULT_KINDS] });
+export const initialState = (budget = 40): ViewState => ({ lens: "aws", budget, open: {}, full: [], kinds: [...DEFAULT_KINDS] });
 
 export interface Chip { type: string; short: string; label: string; cat: Category; count: number; ids: string[] }
 export interface Tally { added: number; removed: number; modified: number; affected: number }
@@ -108,7 +106,7 @@ function byModule(graph: Graph): Map<string, GNode> {
 
   const frame = (id: string, title: string, service: string, parent: string | undefined, file: string): GNode => ({
     id, type: "module", container: true, virtual: true, external: false, cat: "module", service, short: "", title, name: "", facts: [], subtitle: "", weight: 60,
-    ...(parent && { parent }), module: "", open: [], spans: [], badges: [], details: [], file, line: 0, changes: [], print: new Map(),
+    ...(parent && { parent }), module: "", open: [], places: [], badges: [], details: [], file, line: 0, changes: [], print: new Map(),
   });
   const moduleFrame = (address: string): string | undefined => {
     if (!address) return undefined;
@@ -141,34 +139,48 @@ const rank = (n: GNode): number => n.weight + changeBonus(n);
  */
 export function autoOpen(tree: Tree, budget: number): Set<string> {
   const open = new Set<string>();
-  const frontier = tree.children("").filter((c) => c.container);
-  const cost = (id: string) => {
-    const list = tree.children(id), leaves = list.filter((c) => !c.container).length;
-    return (tree.lens === "terraform" ? shownLeaves(list.length - leaves, limitOf(id)) : list.length - leaves) + shownLeaves(leaves, limitOf(id));
+  const frontier: GNode[][] = [];
+  // Similar subnets or regions side by side open or stay closed together: otherwise they seem different.
+  const add = (id: string) => {
+    const alike = new Map<string, GNode[]>();
+    for (const c of tree.children(id)) if (c.container) {
+      // A closed frame around subnets would hide that they are separate, so it opens together with its network.
+      if (c.type === GROUP) { open.add(c.id); add(c.id); continue; }
+      const key = tree.lens === "aws" ? [c.type, ...tree.leaves(c.id).map((l) => l.type).sort()].join("|") : c.id;
+      alike.set(key, [...(alike.get(key) ?? []), c]);
+    }
+    frontier.push(...alike.values());
+  };
+  add("");
+  const cost = (id: string): number => {
+    // An empty subnet is a small box, so it must not close the network it belongs to.
+    const list = tree.children(id).filter((c) => !(tree.lens === "aws" && /subnet$/.test(c.type) && !tree.children(c.id).length)), leaves = list.filter((c) => !c.container).length;
+    return list.filter((c) => c.type === GROUP).reduce((s, c) => s + cost(c.id), 0) + (tree.lens === "terraform" ? shownLeaves(list.length - leaves, limitOf(id)) : list.length - leaves) + shownLeaves(leaves, limitOf(id));
   };
   let visible = cost("");
   const value = (c: GNode) => Math.max(rank(c), ...tree.inside(c.id).map(rank));
   // The cloud is always open: collapsed, it says nothing.
-  const cloud = frontier.findIndex((c) => c.id === CLOUD);
+  const cloud = frontier.findIndex(([c]) => c!.id === CLOUD);
   if (cloud >= 0) {
     frontier.splice(cloud, 1);
     open.add(CLOUD);
     visible += cost(CLOUD);
-    frontier.push(...tree.children(CLOUD).filter((c) => c.container));
+    add(CLOUD);
   }
   while (frontier.length) {
     let best = -1, bestScore = -1;
-    for (const [i, c] of frontier.entries()) {
-      const add = cost(c.id);
-      if (visible + add > budget) continue;
-      const score = value(c) / Math.max(1, add);
+    for (const [i, list] of frontier.entries()) {
+      const more = list.reduce((s, c) => s + cost(c.id), 0);
+      if (visible + more > budget) continue;
+      const score = Math.max(...list.map(value)) / Math.max(1, more);
       if (score > bestScore) [best, bestScore] = [i, score];
     }
     if (best < 0) break;
-    const [c] = frontier.splice(best, 1);
-    open.add(c!.id);
-    visible += cost(c!.id);
-    frontier.push(...tree.children(c!.id).filter((x) => x.container));
+    for (const c of frontier.splice(best, 1)[0]!) {
+      open.add(c.id);
+      visible += cost(c.id);
+      add(c.id);
+    }
   }
   return open;
 }
