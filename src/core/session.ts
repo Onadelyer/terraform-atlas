@@ -1,7 +1,8 @@
-import { awsGraph, CLOUD, type AwsGraph } from "./aws.ts";
+import { awsGraph, CLOUD, GROUP, type AwsGraph } from "./aws.ts";
 import type { EdgeKind } from "./catalog.ts";
 import { fit } from "./fit.ts";
 import { blockOf, type CodeBlock, type GEdge, type GNode, type Graph } from "./graph.ts";
+import type { Span } from "./grid.ts";
 import { layout, type Box, type Placed, type Point } from "./layout.ts";
 import { buildView, initialState, lookOf, reveal, Tree, type Chip, type Lens, type Tally, type VEdge, type ViewState } from "./view.ts";
 
@@ -35,6 +36,9 @@ export interface SceneNode {
   tally: Tally;
   files: string[];
   data?: Omit<GNode, "print">;
+  spans?: Span[];
+  grid?: true;
+  column?: true;
 }
 
 export interface SceneEdge extends Omit<VEdge, "members"> {
@@ -123,7 +127,7 @@ export class Session {
   async scene(hint: { anchor?: string; focus?: string[] } = {}): Promise<Scene> {
     const { lens } = this.state, kinds: EdgeKind[] = lens === "aws" ? this.state.kinds : ["ref"];
     const { graph, tree, placed: full } = await (this.arranged ??= this.arrange());
-    const placeOf = (id: string) => tree.ancestors(id).reverse().map((a) => tree.nodes.get(a)!).filter((a) => a.id !== CLOUD).map((a) => a.title || a.service).join(" / ");
+    const placeOf = (id: string) => tree.ancestors(id).reverse().map((a) => tree.nodes.get(a)!).filter((a) => a.id !== CLOUD && a.type !== GROUP).map((a) => a.title || a.service).join(" / ");
     const edges = new Map(graph.edges.map((e) => [e.id, e]));
     const placed = fit(full, new Set(full.edges.filter((e) => e.members.some((id) => kinds.includes(edges.get(id)!.kind))).map((e) => e.id)));
     const real = [...tree.nodes.values()].filter((n) => !n.virtual);

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
 import { awsGraph } from "../src/core/aws.ts";
 import { DEFAULT_KINDS } from "../src/core/view.ts";
-import { extent } from "../src/core/layout.ts";
-import { Session } from "../src/core/session.ts";
-import { graphOf, shop } from "./helpers.ts";
+import { buildGraph } from "../src/core/graph.ts";
+import { extent, type Box } from "../src/core/layout.ts";
+import { loadProject } from "../src/core/project.ts";
+import { Session, type Scene } from "../src/core/session.ts";
+import { disk, graphOf, root, shop } from "./helpers.ts";
 
 const NET = `resource "aws_vpc" "v" { cidr_block = "10.0.0.0/16" }
 resource "aws_subnet" "s" {
@@ -39,40 +43,75 @@ const SERVICES: Record<string, string> = {
   aws_dms_replication_instance: "replication_subnet_group_id = aws_dms_replication_subnet_group.g.id",
 };
 
-for (const [type, code] of Object.entries(SERVICES)) test(`${type} is visible in every subnet it uses`, async () => {
+for (const [type, code] of Object.entries(SERVICES)) test(`${type} goes across every subnet it uses`, async () => {
   const used = /(aws_\w+_subnet_group)/.exec(code)?.[1];
   const g = awsGraph(await graphOf(`${NET}${used ? group(used) : ""}resource "${type}" "x" {\n ${code}\n}`));
-  const small = [...g.nodes.values()].filter((n) => n.of === `${type}.x`);
-  assert.deepEqual(small.map((n) => n.parent), ["aws_subnet.s[0]", "aws_subnet.s[1]"]);
-  assert.ok(g.edges.every((e) => small.every((n) => n.id !== e.from && n.id !== e.to)), "lines belong to the full icon");
+  assert.deepEqual(g.nodes.get(`${type}.x`)!.across, ["aws_subnet.s[0]", "aws_subnet.s[1]"]);
 });
 
 test("a resource in one subnet is simply inside it, and a server whose subnet is unknown is not guessed", async () => {
   const g = awsGraph(await graphOf(`${NET}resource "aws_lb" "one" { subnets = [aws_subnet.s[0].id] }
 resource "aws_instance" "i" { subnet_id = var.x ? aws_subnet.s[0].id : aws_subnet.s[1].id }`));
   assert.equal(g.nodes.get("aws_lb.one")!.parent, "aws_subnet.s[0]");
-  assert.ok([...g.nodes.values()].every((n) => !n.of));
+  assert.ok([...g.nodes.values()].every((n) => !n.across));
 });
 
-test("small icons are not counted, and a closed network counts each resource once", async () => {
-  const s = new Session(await shop(), 40), scene = await s.scene();
-  const small = scene.nodes.filter((n) => n.data?.of);
-  assert.equal(small.length, 8);
-  assert.ok(scene.index.every((n) => !n.id.includes("@")));
-  const vpc = "module.network.aws_vpc.main";
-  s.apply({ type: "toggle", id: vpc, open: false });
-  const closed = (await s.scene()).nodes.find((n) => n.id === vpc)!;
-  assert.ok(closed.chips.every((c) => new Set(c.ids).size === c.ids.length && c.ids.every((id) => !id.includes("@"))));
-});
+const touches = (a: Box, b: Box) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
 
-test("small icons stay inside their subnets, whichever lines are shown", async () => {
-  const s = new Session(await shop(), 40);
-  for (const kinds of [DEFAULT_KINDS, ["traffic" as const], []]) {
-    s.apply({ type: "kinds", kinds });
-    const { nodes } = await s.scene();
-    for (const n of nodes.filter((x) => x.data?.of)) {
-      const a = extent(n), b = nodes.find((x) => x.id === n.parent)!.box;
-      assert.ok(a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h, `${n.id} with ${kinds.join() || "no lines"}`);
+/** Every wide box covers its subnets and no others, nothing overlaps, and lines run into the right boxes without crossing icons. */
+function check({ nodes, edges }: Scene): void {
+  const at = new Map(nodes.map((n) => [n.id, n])), icons = nodes.filter((n) => n.kind === "card" || n.kind === "more");
+  for (const n of nodes.filter((x) => x.spans)) for (const c of nodes.filter((x) => x.column && x.parent === n.parent)) {
+    const covered = n.spans!.some((s) => touches({ ...n.box, x: n.box.x + s.x, w: s.w }, c.box));
+    assert.equal(covered, n.data!.across!.includes(c.id), `${n.id} and ${c.id}`);
+  }
+  for (const [i, a] of icons.entries()) for (const b of icons.slice(i + 1)) assert.ok(!touches(extent(a), extent(b)), `${a.id} × ${b.id}`);
+  for (const e of edges) {
+    const [p, q] = [e.points[0]!, e.points.at(-1)!];
+    for (const [point, id] of [[p, e.from], [q, e.to]] as const) {
+      const b = at.get(id)!.box;
+      assert.ok([b.x, b.x + b.w].some((x) => Math.abs(x - point.x) < 1) && point.y >= b.y - 1 && point.y <= b.y + b.h + 1, `${e.id} is attached to ${id}`);
+    }
+    for (const [i, b] of e.points.slice(1).entries()) {
+      const a = e.points[i]!, line = { x: Math.min(a.x, b.x) + 1, y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x) - 2, h: Math.abs(a.y - b.y) };
+      for (const n of icons) if (n.id !== e.from && n.id !== e.to) assert.ok(!touches(line, n.box), `${e.id} runs over ${n.id}`);
     }
   }
+}
+
+test("shop: wide boxes and lines are in place, whichever lines are shown", async () => {
+  const s = new Session(await shop(), 40);
+  assert.equal((await s.scene()).nodes.filter((n) => n.spans).length, 4);
+  for (const kinds of [DEFAULT_KINDS, ["traffic" as const], ["data" as const, "event" as const], []]) {
+    s.apply({ type: "kinds", kinds });
+    check(await s.scene());
+  }
+});
+
+test("a subnet in the middle that is not used is not covered, or the subnets change places", async () => {
+  const lb = (name: string, ...i: number[]) => `resource "aws_lb" "${name}" { subnets = [${i.map((x) => `aws_subnet.s[${x}].id`).join()}] }\n`;
+  const net = NET.replace("count  = 2", "count  = 3");
+  const one = await new Session(await graphOf(net + lb("a", 0, 2)), 40).scene();
+  check(one);
+  assert.equal(one.nodes.find((n) => n.id === "aws_lb.a")!.spans!.length, 1);
+  const all = await new Session(await graphOf(net + lb("a", 0, 1) + lb("b", 1, 2) + lb("c", 0, 2)), 40).scene();
+  check(all);
+  assert.deepEqual(all.nodes.flatMap((n) => n.spans?.length ?? []).sort(), [1, 1, 2]);
+});
+
+test("a subnet with shared resources can be closed", async () => {
+  const s = new Session(await shop(), 40), id = "module.network.aws_subnet.app[0]";
+  s.apply({ type: "toggle", id, open: false });
+  const scene = await s.scene();
+  check(scene);
+  assert.ok(scene.nodes.find((n) => n.id === id)!.chips.some((c) => c.label === "EC2" && c.count === 2));
+});
+
+for (const dir of (await readdir(path.join(root, "examples/github"))).sort()) test(`example ${dir}: wide boxes and lines are in place`, async () => {
+  const found = [...(await readFile(path.join(root, "examples/README.md"), "utf8")).matchAll(/`(examples\/github\/[^`]+)`/g)].map((m) => m[1]!).find((p) => p.split("/")[2] === dir);
+  if (!found) return;
+  const s = new Session(buildGraph(await loadProject(disk, path.join(root, found))), 40);
+  check(await s.scene());
+  s.apply({ type: "kinds", kinds: ["traffic"] });
+  check(await s.scene());
 });

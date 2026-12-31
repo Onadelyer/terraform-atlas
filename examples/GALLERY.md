@@ -4,7 +4,7 @@
 Every example as its diagram looks right after opening. Click a picture to see it at full size.
 
 Lines: **dark** is traffic, **pink dashed** is events, **blue** is data, **grey dotted** is network access.
-A small dashed icon is the same resource in each subnet it uses.
+A wide box is one resource that works in every subnet it covers.
 
 ## shop
 

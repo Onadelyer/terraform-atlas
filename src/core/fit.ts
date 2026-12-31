@@ -27,8 +27,13 @@ export function fit(full: Placed, shown: ReadonlySet<string>): Placed {
   return along("x", along("y", { ...full, edges }));
 }
 
-function along(axis: Axis, d: Placed): Placed {
-  const X = axis === "x", nodes = new Map(d.nodes.map((n) => [n.id, n])), size = X ? d.width : d.height;
+function along(axis: Axis, all: Placed): Placed {
+  const X = axis === "x", nodes = new Map(all.nodes.map((n) => [n.id, n]));
+  /** A group of subnets moves as a whole, with everything in it. */
+  const whole = (id: string): string => { for (let n = nodes.get(id); n; n = nodes.get(n.parent)) if (n.grid) return n.id; return id; };
+  const within = new Set(all.edges.filter((e) => nodes.get(whole(e.from))!.grid && whole(e.from) === whole(e.to)).map((e) => e.id));
+  const d = { ...all, nodes: all.nodes.filter((n) => whole(n.id) === n.id), edges: all.edges.filter((e) => !within.has(e.id)) };
+  const size = X ? d.width : d.height;
   const side = (b: Box) => X ? { low: b.x, high: b.x + b.w, start: b.y, end: b.y + b.h } : { low: b.y, high: b.y + b.h, start: b.x, end: b.x + b.w };
   const pos = (p: Point) => X ? p.x : p.y, across = (p: Point) => X ? p.y : p.x;
   const parents = new Set(d.nodes.map((n) => n.parent));
@@ -42,7 +47,7 @@ function along(axis: Axis, d: Placed): Placed {
   // A frame has two sides that move separately. Everything else has a fixed size.
   const items = new Map<string, Item>(), vars = new Map<string, [number, number]>();
   for (const n of d.nodes) {
-    const b = side(n.box), from = variable(b.low), framed = n.kind === "frame" && parents.has(n.id), to = framed ? variable(b.high) : from;
+    const b = side(n.box), from = variable(b.low), framed = n.kind === "frame" && !n.grid && parents.has(n.id), to = framed ? variable(b.high) : from;
     vars.set(n.id, [from, to]);
     items.set(n.id, { from, to, node: n, ...side(extent(n)) });
     if (framed) rule(from, to, Math.min(b.high - b.low, X ? frameWidth(n) : HEADER_H));
@@ -89,6 +94,7 @@ function along(axis: Axis, d: Placed): Placed {
     for (const it of items.values()) {
       if (!near(l, it)) continue;
       const n = it.node!, b = side(n.box);
+      if (n.grid && l.low > b.low && l.low < b.high) continue;
       if (n.kind === "frame" && l.low > b.low && l.low < b.high) {
         rule(it.from, l.from, Math.min(l.low - b.low, X ? LINE_GAP : HEADER_H));
         rule(l.from, it.to, Math.min(b.high - l.low, LINE_GAP));
@@ -103,8 +109,9 @@ function along(axis: Axis, d: Placed): Placed {
   // Lines stay attached to their icons.
   const ports = new Map<string, { v: number; at: number }[]>();
   for (const e of d.edges) for (const r of runs.get(e.id)!) for (const [end, id, p] of [[r.first, e.from, e.points[0]!], [r.last, e.to, e.points.at(-1)!]] as const) {
-    const n = nodes.get(id)!, b = side(n.box), v = vars.get(id)!;
     if (!end) continue;
+    const n = nodes.get(whole(id))!, b = side(n.box), v = vars.get(n.id)!;
+    if (n.grid) { rule(v[0], r.v, r.at - b.low); rule(r.v, v[0], b.low - r.at); continue; }
     rule(v[0], r.v, Math.min(r.at - b.low, PORT));
     rule(r.v, v[1], Math.min(b.high - r.at, PORT) - (v[0] === v[1] ? b.high - b.low : 0));
     if (n.kind === "card") { const key = `${id} ${across(p) > (b.start + b.end) / 2}`; ports.set(key, [...(ports.get(key) ?? []), { v: r.v, at: r.at }]); }
@@ -137,7 +144,11 @@ function along(axis: Axis, d: Placed): Placed {
     const [a, b] = vars.get(n.id)!, low = at[a]!, box = X ? { ...n.box, x: low, ...(a !== b && { w: at[b]! - low }) } : { ...n.box, y: low, ...(a !== b && { h: at[b]! - low }) };
     return [n.id, { ...n, box }];
   }));
-  return { ...d, ...(X ? { width: total } : { height: total }), nodes: [...moved.values()], edges: d.edges.map((e) => ({ ...e, points: reroute(e, axis, runs.get(e.id)!.map((r) => at[r.v]!), nodes, moved) })) };
+  for (const n of all.nodes) if (!moved.has(n.id)) {
+    const at = whole(n.id), by = moved.get(at)!.box[axis] - nodes.get(at)!.box[axis];
+    moved.set(n.id, { ...n, box: { ...n.box, [axis]: n.box[axis] + by } });
+  }
+  return { ...d, ...(X ? { width: total } : { height: total }), nodes: all.nodes.map((n) => moved.get(n.id)!), edges: all.edges.map((e) => within.has(e.id) ? { ...e, points: e.points.map((p) => ({ ...p, [axis]: p[axis] + moved.get(e.from)!.box[axis] - nodes.get(e.from)!.box[axis] })) } : ({ ...e, points: reroute(e, axis, runs.get(e.id)!.map((r) => at[r.v]!), nodes, moved) })) };
 }
 
 const near = (a: Item, b: Item) => a.start < b.end + NEAR && b.start < a.end + NEAR;
