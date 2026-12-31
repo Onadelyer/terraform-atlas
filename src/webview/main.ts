@@ -566,6 +566,7 @@ function show(next: Scene): void {
   draw(next);
   // The found resource may have been part of another icon.
   if (next.focus?.length === 1 && selected?.kind === "node") selected = { kind: "node", id: next.focus[0]! };
+  if (selected?.kind === "edge" && !next.edges.some((e) => e.id === selected!.id)) selected = undefined;
   if (selected?.kind === "node" && !next.index.some((n) => n.id === selected!.id) && !next.nodes.some((n) => n.id === selected!.id)) selected = undefined;
   paint();
   drawPanel();
@@ -577,7 +578,8 @@ function show(next: Scene): void {
     camera.move({ k, x: x + (was.x - now.x) * k, y: y + (was.y - now.y) * k }, true);
   } else if (first) camera.fit({ x: 0, y: 0, w: next.width, h: next.height }, 1, false);
   else if (next.focus) focusOn(next.focus);
-  else if (!camera.touched) fitAll();
+  // Showing or hiding lines changes only the lines: the camera stays where it is.
+  else if (!camera.touched && !(before && before.lens === next.lens && before.kinds.join() !== next.kinds.join())) fitAll();
   const visible = next.nodes.filter((n) => n.kind === "card" && !n.data!.virtual).length;
   status.replaceChildren(h("span", {}, `Resources: ${next.total}${next.lens === "terraform" ? `, on screen ${visible}` : ""}`), ...next.notes.map((n) => h("span", { class: "note" }, n)));
 }

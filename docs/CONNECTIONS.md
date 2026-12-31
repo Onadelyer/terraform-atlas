@@ -123,6 +123,10 @@ Folding only hides: a closed frame, or an "N more" card, opens with a click. Sim
 
 The most important and most connected resources stay visible, and the rest go to the "N more" card. If more than five lines lead to that card, only their number is shown on it. Click the card to see everything.
 
+## Showing only some lines
+
+The Traffic, Events, Network access and Data buttons only show or hide lines. Nothing else moves, because the layout always takes all connections into account.
+
 ## How to see the code of a connection
 
 Click an arrow. The panel shows the Terraform code that created it: the relevant line is highlighted with one line of context around it, and the block header is above, for example `resource "aws_lb" "public" {`.

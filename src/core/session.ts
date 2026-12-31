@@ -1,8 +1,8 @@
 import { awsGraph, CLOUD, type AwsGraph } from "./aws.ts";
 import type { EdgeKind } from "./catalog.ts";
 import { blockOf, type CodeBlock, type GEdge, type GNode, type Graph } from "./graph.ts";
-import { layout, type Box, type Point } from "./layout.ts";
-import { buildView, initialState, reveal, Tree, type Chip, type Lens, type Tally, type VEdge, type ViewState } from "./view.ts";
+import { layout, type Box, type Placed, type Point } from "./layout.ts";
+import { buildView, initialState, lookOf, reveal, Tree, type Chip, type Lens, type Tally, type VEdge, type ViewState } from "./view.ts";
 
 /** Everything needed for drawing. It goes through postMessage, so it is plain data only. */
 export interface Scene {
@@ -62,6 +62,8 @@ export type Command =
 export class Session {
   private graph: Graph;
   private state: ViewState;
+  /** The finished layout. Choosing which lines to show reuses it, so that nothing moves. */
+  private arranged?: Promise<{ graph: Omit<AwsGraph, "alias" | "copies">; tree: Tree; placed: Placed }> | undefined;
 
   constructor(graph: Graph, budget: number) {
     this.graph = graph;
@@ -70,6 +72,7 @@ export class Session {
 
   setGraph(graph: Graph): void {
     this.graph = graph;
+    this.arranged = undefined;
   }
 
   /** What we draw: the AWS architecture, or the Terraform code with its references. */
@@ -80,6 +83,7 @@ export class Session {
 
   apply(cmd: Command): { anchor?: string; focus?: string[] } {
     const s = this.state;
+    if (cmd.type !== "kinds") this.arranged = undefined;
     switch (cmd.type) {
       case "toggle": this.state = { ...s, open: { ...s.open, [cmd.id]: cmd.open } }; return { anchor: cmd.id };
       case "more": this.state = { ...s, full: [...s.full, cmd.parent] }; return cmd.parent ? { anchor: cmd.parent } : {};
@@ -110,11 +114,14 @@ export class Session {
     return { ...(main && { main }), parts: all(n?.details.map((d) => d.id) ?? []), members: all(n?.members?.map((m) => m.id) ?? []) };
   }
 
+  private async arrange(): Promise<{ graph: Omit<AwsGraph, "alias" | "copies">; tree: Tree; placed: Placed }> {
+    const { alias: _, copies: __, ...graph } = this.drawn(), tree = new Tree(graph, this.state.lens);
+    return { graph, tree, placed: await layout(buildView(graph, this.state, tree)) };
+  }
+
   async scene(hint: { anchor?: string; focus?: string[] } = {}): Promise<Scene> {
-    const { alias: _, copies: __, ...graph } = this.drawn();
-    const state: ViewState = this.state.lens === "aws" ? this.state : { ...this.state, kinds: ["ref"] };
-    const tree = new Tree(graph, state.lens);
-    const placed = await layout(buildView(graph, state, tree));
+    const { lens } = this.state, kinds: EdgeKind[] = lens === "aws" ? this.state.kinds : ["ref"];
+    const { graph, tree, placed } = await (this.arranged ??= this.arrange());
     const placeOf = (id: string) => tree.ancestors(id).reverse().map((a) => tree.nodes.get(a)!).filter((a) => a.id !== CLOUD).map((a) => a.title || a.service).join(" / ");
     const edges = new Map(graph.edges.map((e) => [e.id, e]));
     const real = [...tree.nodes.values()].filter((n) => !n.virtual);
@@ -122,8 +129,11 @@ export class Session {
     for (const n of real) if (n.change) tally[n.change]++;
     return {
       nodes: placed.nodes.map(({ node, merged: _, ...n }) => ({ ...n, ...(node && { data: strip(node) }) })),
-      edges: placed.edges.map((e) => ({ ...e, members: e.members.map((id) => { const { id: _, ...rest } = edges.get(id)!; return rest; }) })),
-      width: placed.width, height: placed.height, lens: state.lens, kinds: state.kinds,
+      edges: placed.edges.flatMap(({ kind: _, change: __, ...e }) => {
+        const shown = e.members.map((id) => edges.get(id)!).filter((m) => kinds.includes(m.kind));
+        return shown.length ? [{ ...e, ...lookOf(shown), members: shown.map(({ id: _, ...rest }) => rest) }] : [];
+      }),
+      width: placed.width, height: placed.height, lens, kinds,
       total: real.reduce((s, n) => s + (n.members?.length || 1), 0), notes: graph.notes, tally,
       index: real.flatMap((n) => [{ id: n.id, title: n.title || n.service, service: n.service, path: placeOf(n.id) },
         ...(n.members ?? []).filter((m) => m.id !== n.id).map((m) => ({ id: m.id, title: m.title, service: m.service, path: placeOf(n.id) }))]),
