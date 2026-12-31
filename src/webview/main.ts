@@ -74,7 +74,7 @@ const kindBox = h("div", { class: "kinds", role: "group", "aria-label": "Which c
 bar.append(h("div", { class: "search" }, search, results), lensBox, kindBox,
   h("button", { class: "plain", title: "Restore the initial expansion", on: { click: () => command({ type: "reset" }) } }, "Reset expansion"),
   h("details", { class: "help" }, h("summary", {}, "How to use"), h("ul", {},
-    ...["Click an icon to see what it is connected to, with details on the right.", "Click an arrow to see the Terraform code that created it.", "The AWS tab shows the architecture; the Terraform tab shows what references what in the code.", "Double-click an icon to open its code.", "The plus and minus in a frame's corner expand and collapse it.",
+    ...["Click an icon to see what it is connected to, with details on the right.", "A small dashed icon in a subnet is a resource that uses several subnets. Its full icon, with the arrows, is next to them.", "Click an arrow to see the Terraform code that created it.", "The AWS tab shows the architecture; the Terraform tab shows what references what in the code.", "Double-click an icon to open its code.", "The plus and minus in a frame's corner expand and collapse it.",
       "Click an icon in a collapsed frame to open the path to exactly those resources.", "The ‹ › arrows above the diagram step through the changes between commits.", "Scroll to move the canvas, or hold Ctrl or ⌘ and scroll to zoom."].map((t) => h("li", {}, t)))));
 
 let hits: Scene["index"] = [];
@@ -272,19 +272,20 @@ function moreElement(n: SceneNode): HTMLElement {
 /** A resource: an AWS icon with a caption below it. */
 function iconElement(n: SceneNode): HTMLElement {
   const d = n.data!;
-  const pick = () => select({ kind: "node", id: n.id });
+  // A small icon stands for a resource drawn elsewhere, so it selects that resource.
+  const id = d.of ?? n.id, pick = () => { if (d.of && !scene!.nodes.some((x) => x.id === id)) go(id); else select({ kind: "node", id }); };
   const times = d.count === undefined ? "" : ` (×${d.count})`;
   const aws = scene!.lens === "aws", users = d.type === "users";
   const [main, second] = aws && d.service ? [d.service, n.title] : [n.title, d.service];
-  const hint = [[d.service, n.title].filter(Boolean).join(": ") + times, d.subtitle, !aws && d.count === "?" ? "The count will be known after terraform plan" : ""].filter(Boolean).join("\n");
-  const el = h("div", { class: `card${users ? " users" : ""}${d.change ? ` changed ${d.change}` : ""}`, role: "button", tabindex: 0, "data-id": n.id, title: hint, "aria-label": `${d.service} ${n.title}${times}` },
-    icon(d.type, 60),
+  const hint = [[d.service, n.title].filter(Boolean).join(": ") + times, d.subtitle, !aws && d.count === "?" ? "The count will be known after terraform plan" : "", d.of && "Uses this subnet. Click to see the resource and its connections."].filter(Boolean).join("\n");
+  const el = h("div", { class: `card${users ? " users" : ""}${d.of ? " small" : ""}${d.change ? ` changed ${d.change}` : ""}`, role: "button", tabindex: 0, "data-id": n.id, title: hint, "aria-label": `${d.service} ${n.title}${times}${d.of ? ", uses this subnet" : ""}` },
+    d.of ? outline(d.type, n.box.w) : icon(d.type, n.box.w),
     h("span", { class: `caption${(main + times).length > 20 ? " long" : ""}` }, h("b", {}, breakable(main + times)), second && h("small", {}, breakable(second))),
     d.change && h("span", { class: `mark ${d.change}`, title: CHANGE[d.change].label }, CHANGE[d.change].sign));
   el.addEventListener("click", pick);
   el.addEventListener("dblclick", () => openCode(n));
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
-  el.addEventListener("mouseenter", () => { if (!selected) paint(n.id); });
+  el.addEventListener("mouseenter", () => { if (!selected) paint(id); });
   el.addEventListener("mouseleave", () => { if (!selected) paint(); });
   return el;
 }
@@ -299,16 +300,16 @@ function groupElement(n: SceneNode): HTMLElement {
   const toggle = () => { if (!hollow && !fixed) command({ type: "toggle", id: n.id, open: !open }); };
   const times = d.count === undefined ? "" : ` (×${d.count})`;
   const name = d.service && n.title && d.service !== n.title ? `${d.service}: ${n.title}` : n.title || d.service;
-  const head = h("div", { class: "head", title: `${name}${times}${d.subtitle ? `\n${d.subtitle}` : ""}${fixed || hollow ? "" : `\nDouble-click: ${open ? "collapse" : "expand"}`}` },
+  const head = h("div", { class: "head", title: `${name}${times}${d.subtitle ? `\n${d.subtitle}` : ""}${hollow ? "\nNo resources" : fixed ? "" : `\nDouble-click: ${open ? "collapse" : "expand"}`}` },
     look.icon && glyph(look.icon, look.color, 25),
     h("span", { class: "name" }, h("span", {}, name !== n.title && n.title && h("i", {}, `${d.service}: `), (n.title || d.service) + times), d.subtitle && h("small", {}, d.subtitle)),
     d.change && h("span", { class: `sign ${d.change}`, title: CHANGE[d.change].label }, CHANGE[d.change].sign), tallyMarks(n),
     !hollow && !fixed && h("button", { class: "toggle", "aria-expanded": open, title: open ? "Collapse" : "Expand", "aria-label": `${open ? "Collapse" : "Expand"} ${n.title}`, on: { click: (e: Event) => { e.stopPropagation(); toggle(); } } }, open ? "−" : "+"));
   const kind = ["aws_subnet", "aws_default_subnet"].includes(d.type) ? "subnet" : d.virtual ? "virtual" : "solid";
   const el = h("div", { class: `${open ? "frame" : "card closed"} ${fixed ? "cloud" : kind}${d.tone ? ` ${d.tone}` : ""}${d.change ? ` changed ${d.change}` : ""}`, "data-id": n.id }, head,
-    !open && (hollow ? h("p", { class: "hollow" }, d.usedBy?.length ? `Used by ${d.usedBy.join(", ")}` : "No resources") : h("div", { class: "chips" }, ...n.chips.map((c) =>
+    !open && !hollow && h("div", { class: "chips" }, ...n.chips.map((c) =>
       h("button", { class: "chip", title: `${c.label}: ${c.count}. Click to open the path to them`, "aria-label": `${c.label}: ${c.count}`, on: { click: (e: Event) => { e.stopPropagation(); command({ type: "reveal", ids: c.ids }); } } }, icon(c.type, 24), `×${c.count}`)),
-      n.extra > 0 && h("span", { class: "chip" }, `+${n.extra}`))));
+      n.extra > 0 && h("span", { class: "chip" }, `+${n.extra}`)));
   el.style.setProperty("--tone", look.color);
   if (fixed) return el;
   const target = open ? head : el;
@@ -339,6 +340,12 @@ function icon(type: string, size: number): Element {
   if (!ref) return h("span", { class: "icon unknown", style: `width:${size}px;height:${size}px;font-size:${size / 3.6}px`, "aria-hidden": "true" }, glyph(type === "module" ? FALLBACK[1]! : FALLBACK[0]!, "#fff", size, 0.18));
   if (!ref.tile) return h("span", { class: "icon" }, glyph(ref.shape, ref.color, size));
   return h("span", { class: "icon", style: `background:${ref.color}` }, glyph(ref.shape, "#fff", size, 0.1));
+}
+
+/** The icon of a resource in one of its subnets: the same shape and color, but only an outline. */
+function outline(type: string, size: number): Element {
+  const ref = ICONS[type] ?? { shape: FALLBACK[type === "module" ? 1 : 0]!, color: "#5a6c86" };
+  return h("span", { class: "icon", style: `color:${ref.color}` }, glyph(ref.shape, ref.color, size - 2, 0.12));
 }
 
 /** How many changes are hidden inside. The container's own change already has a separate sign. */
@@ -427,6 +434,10 @@ function paint(hover?: string): void {
   } else if (selected?.kind === "badge") {
     for (const n of scene.nodes) if (n.data?.badges.some((b) => b.id === selected!.id)) lit.add(n.id);
   }
+  // A resource and its small icons in the subnets are lit together.
+  const small = scene.nodes.filter((n) => n.data?.of);
+  for (const n of small) if (lit.has(n.id)) lit.add(n.data!.of!);
+  for (const n of small) if (lit.has(n.data!.of!)) lit.add(n.id);
   const dim = lit.size > 0;
   stage.classList.toggle("focus", dim);
   stage.classList.toggle("comparing", compare.from !== undefined || compare.plan !== undefined);
@@ -434,7 +445,7 @@ function paint(hover?: string): void {
   for (const n of scene.nodes) {
     const el = drawn.get(`${n.id}|${n.kind}`)!;
     el.classList.toggle("lit", lit.has(n.id));
-    el.classList.toggle("selected", selected?.kind === "node" && selected.id === n.id);
+    el.classList.toggle("selected", selected?.kind === "node" && (selected.id === n.id || selected.id === n.data?.of));
     const mine = scene.lens === "terraform" && n.kind !== "frame" && active !== undefined && n.files.includes(active);
     el.classList.toggle("infile", mine);
     el.classList.toggle("usedbyfile", !mine && scene!.lens === "terraform" && n.kind !== "frame" && n.files.some((f) => direct.has(f)));
@@ -625,7 +636,7 @@ function show(next: Scene): void {
   drawTime(next);
   if (relined) morph(next); else draw(next);
   // The found resource may have been part of another icon.
-  if (next.focus?.length === 1 && selected?.kind === "node") selected = { kind: "node", id: next.focus[0]! };
+  if (next.focus?.length === 1 && selected?.kind === "node") selected = { kind: "node", id: next.nodes.find((n) => n.id === next.focus![0])?.data?.of ?? next.focus[0]! };
   if (selected?.kind === "edge" && !next.edges.some((e) => e.id === selected!.id)) selected = undefined;
   if (selected?.kind === "node" && !next.index.some((n) => n.id === selected!.id) && !next.nodes.some((n) => n.id === selected!.id)) selected = undefined;
   paint();

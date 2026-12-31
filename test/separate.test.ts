@@ -34,7 +34,7 @@ resource "aws_lb" "two" { subnets = [aws_subnet.app[0].id, aws_subnet.app[1].id]
   assert.deepEqual([0, 1, 2, 3].map((i) => at(`aws_instance.each[${i}]`).parent), [0, 1, 2, 0].map((i) => `aws_subnet.app[${i}]`));
   assert.equal(at("aws_instance.local").parent, "aws_subnet.app[1]");
   assert.equal(at(at("aws_lb.two").parent!).service, "Private subnets");
-  assert.deepEqual([0, 1, 2].map((i) => at(`aws_subnet.app[${i}]`).usedBy), [["Load Balancer"], ["Load Balancer"], undefined]);
+  assert.deepEqual([...g.nodes.values()].filter((n) => n.of).map((n) => [n.of, n.parent]), [0, 1].map((i) => ["aws_lb.two", `aws_subnet.app[${i}]`]));
 });
 
 test("for_each: copies are called by their keys, and each.key pairs them one to one", async () => {

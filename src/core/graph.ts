@@ -48,8 +48,8 @@ export interface GNode {
   places: string[];
   /** Repeated with `count` or `for_each`: what differs between the copies. */
   copies?: Copy[];
-  /** For a subnet: what works in it but is drawn in the frame around it, because it spans several subnets. */
-  usedBy?: string[];
+  /** A small icon that shows the resource with this id in one of its subnets. The resource itself has an icon of its own. */
+  of?: string;
   badges: Badge[];
   details: Detail[];
   file: string;

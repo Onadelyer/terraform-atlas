@@ -25,7 +25,7 @@ test("shop: every subnet is a separate frame, and shared resources stand around 
   assert.equal(at("module.app.aws_lb.public").parent, group!.id);
   assert.equal(at("module.network.aws_nat_gateway.main").parent, "module.network.aws_subnet.public_a");
   assert.deepEqual([0, 1, 2].map((i) => at(`module.app.aws_instance.worker[${i}]`).parent), [0, 1, 0].map((i) => `module.network.aws_subnet.app[${i}]`));
-  assert.deepEqual(at("module.network.aws_subnet.app[1]").usedBy, ["EC2 Auto Scaling"]);
+  assert.deepEqual([...g.nodes.values()].filter((n) => n.of && n.parent === "module.network.aws_subnet.app[1]").map((n) => n.service), ["EC2 Auto Scaling"]);
   assert.ok([...g.nodes.values()].every((n) => !n.change), "no changes without a comparison");
 });
 

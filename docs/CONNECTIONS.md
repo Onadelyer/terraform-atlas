@@ -110,12 +110,22 @@ If security group B has an ingress rule whose source is security group A, all re
 Everything that exists separately in AWS is drawn separately. This is the same for all services.
 
 - **`count` and `for_each`:** every copy has its own icon or frame with its own name, address range and place. `aws_subnet.app[1]` and `[count.index]` lead to that exact subnet.
-- **Subnets are never merged.** If a load balancer, a database or a service works in several subnets, it is drawn once, next to them, in a dashed frame around these subnets. An empty subnet says what uses it.
+- **Subnets are never merged.** If a load balancer, a database or a service works in several subnets, its icon with all its arrows is next to them, in a dashed frame around these subnets. Each of the subnets also has a small icon of it, see below.
 - **Equal servers, secrets, repositories, schedules and regions** are also separate.
 - **Parts that cannot exist without their owner** are drawn as the owner: EventBridge rules belong to their event bus, and Aurora instances to their cluster. The number of parts is in the name.
 - **An unknown number** is known only after `terraform plan`. Such subnets are one frame named in the plural, for example "Private subnets". Other resources are one icon.
 - **More than 100 copies** of one resource stay one icon with the number.
 - **A connection between copies** goes one to one if its code uses `count.index`, `each.key` or `each.value`. Otherwise every copy is connected to every copy.
+
+### Small icons in subnets
+
+A resource that uses several subnets has a small dashed icon in every one of them, so each subnet shows everything that works in it.
+
+- **It is the same resource, not one more.** Only the full icon has arrows, and the number of resources counts it once.
+- **Hover over or click either icon** to light up the resource in all its subnets together with its connections.
+- **What it means depends on the service.** A load balancer or an interface endpoint has a network interface in every subnet. A database, ECS or Auto Scaling may use any of its subnets, and the code does not say which ones it uses right now.
+- **A subnet without icons** has nothing that is known to work in it.
+- **There are no small icons** if the number of subnets is unknown, because then they are one frame with the resource inside, or if a server may be in any one of several subnets, because the code does not say in which.
 
 Folding only hides: a closed frame, or an "N more" card, opens with a click. Similar subnets and regions are all open or all closed. On the Terraform tab, one block of code is one icon, and "×3" is the number of its copies.
 
@@ -180,6 +190,7 @@ The logic there is different: an arrow A → B means only that the code of resou
 | Rules for security groups, IAM and configuration | `src/core/graph.ts`: `linkSecurityGroups`, `linkIam`, `linkReferences` |
 | IAM actions, their direction and `Deny` | `src/core/iam.ts` |
 | Copies of a resource and their exact subnets | `src/core/graph.ts`: `repeated`, `exact`; `src/core/aws.ts`: `settle`, `pairs` |
+| Small icons in subnets | `src/core/aws.ts`: `standIns`; subnet attributes of each service: `PLACE_ATTRS` in `src/core/catalog.ts` |
 | Final type and hiding | `src/core/aws.ts`: `meaning`, `convert` |
 | Users and entry points | `src/core/aws.ts`: `entrances` |
 | Tracing references | `src/core/project.ts`: `trace`; computing values: `src/core/evaluate.ts` |

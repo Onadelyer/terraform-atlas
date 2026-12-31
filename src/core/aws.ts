@@ -4,6 +4,7 @@ import { mergeReasons } from "./snippet.ts";
 
 /**
  * The AWS architecture derived from the Terraform graph, as an engineer would draw it.
+ * A resource that works in several subnets also has a small icon in each of them, see `standIns`.
  * One resource in AWS is one icon or frame, even if the code repeats it with `count`. Only parts that
  * cannot exist without their owner are drawn as the owner: rules of an event bus, instances of Aurora.
  * Addresses, modules, variables and supporting resources stay on the Terraform tab.
@@ -80,11 +81,6 @@ export function awsGraph(source: Graph): AwsGraph {
     if (list.length > 1) absorb({ ...plain(list[0]!), id: `bus:${list[0]!.parent ?? ""}`, title: `default bus, ${list.length} rules` }, list);
   }
 
-  for (const n of nodes.values()) if (n.places.length > 1 && !SUBNET.test(n.type) && !SINGLE.has(n.type)) for (const s of n.places) {
-    const zone = nodes.get(lookup(s) ?? "");
-    if (zone && zone.id !== n.id && SUBNET.test(zone.type) && !(zone.usedBy ??= []).includes(n.service)) zone.usedBy.push(n.service);
-  }
-
   let edges = convert(source, nodes, ends);
 
   if (nodes.size) {
@@ -95,6 +91,9 @@ export function awsGraph(source: Graph): AwsGraph {
     if (edges.some((e) => e.from === USERS)) nodes.set(USERS, virtual(USERS, "Users", false));
   }
 
+  // Only now, because small icons have no lines of their own.
+  for (const n of standIns(nodes, lookup)) nodes.set(n.id, n);
+
   const opaque = [...nodes.values()].filter((n) => n.type === "module").map((n) => n.title);
   const notes = [
     ...(opaque.length ? [`Contents unknown: ${opaque.join(", ")}. Run terraform init.`] : []),
@@ -104,6 +103,19 @@ export function awsGraph(source: Graph): AwsGraph {
   for (const id of into.keys()) { const at = lookup(id); if (at) alias.set(id, at); }
   for (const [id, list] of repeated) if (!nodes.has(id)) { const at = lookup(list[0]); if (at) alias.set(id, at); }
   return { ...source, nodes, edges, notes, alias, copies: new Map([...repeated.keys()].map((id) => [id, ends(id)])) };
+}
+
+/**
+ * A resource in several subnets has one icon with all its lines, next to the subnets. So that every subnet also shows
+ * what works in it, it gets a small icon of the resource without lines.
+ */
+function standIns(nodes: Map<string, GNode>, lookup: (id: string) => string | undefined): GNode[] {
+  return [...nodes.values()].filter((n) => !n.container && !SINGLE.has(n.type)).flatMap((n) => {
+    const zones = [...new Set(n.places.map(lookup))].filter((id): id is string => id !== undefined && SUBNET.test(nodes.get(id)!.type));
+    if (zones.length < 2) return [];
+    const { members: _, count: __, exposed: ___, ...rest } = n;
+    return zones.map((parent): GNode => ({ ...rest, id: `${n.id}@${parent}`, of: n.id, parent, virtual: true, open: [], places: [], badges: [], details: [], changes: [], print: new Map() }));
+  });
 }
 
 /**

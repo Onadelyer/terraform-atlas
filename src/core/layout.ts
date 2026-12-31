@@ -9,9 +9,9 @@ export interface PlacedEdge extends VEdge { points: Point[] }
 export interface Placed { nodes: PlacedNode[]; edges: PlacedEdge[]; width: number; height: number }
 
 /** An icon with a caption below it, as in draw.io. The node's frame is the icon itself, so lines attach to it. */
-export const ICON = 60, LABEL_W = 124, LABEL_H = 52;
+export const ICON = 60, SMALL = 40, LABEL_W = 124, LABEL_H = 52;
 export const HEADER_H = 34, PAD = 20, GAP = 20;
-const CLOSED_W = 216, CLOSED_H = 84, OVERHANG = (LABEL_W - ICON) / 2;
+const CLOSED_W = 216, CLOSED_H = 84, EMPTY_H = 48;
 
 // A CommonJS module arrives differently in Node and in an esbuild bundle.
 const Elk = ((ElkModule as unknown as { default?: typeof ElkModule }).default ?? ElkModule) as typeof ElkModule;
@@ -85,7 +85,7 @@ export async function layout(view: View): Promise<Placed> {
       n.kind === "frame" ? { id: n.id, children: await children(n.id, n.children), layoutOptions: FRAME_OPTIONS(n) } : { id: n.id, ...size(n), ...(n.kind !== "closed" && (n.id === USERS ? { ...CAPTION, layoutOptions: { ...CAPTION.layoutOptions, "elk.layered.layering.layerConstraint": "FIRST" } } : CAPTION)) }));
     const loose = list.filter((c) => !tied.has(c.id));
     if (loose.length) {
-      const id = `pack:${parent}`, p = pack(await Promise.all(loose.map(single)));
+      const id = `pack:${parent}`, p = pack(await Promise.all(loose.map(single)), row(loose));
       packs.set(id, p);
       out.push({ id, width: p.w, height: p.h });
     }
@@ -95,7 +95,7 @@ export async function layout(view: View): Promise<Placed> {
   /** One self-contained element together with everything inside it. */
   const single = async (n: VNode): Promise<Piece> => {
     if (n.kind === "closed") { const { width: w, height: h } = size(n); return { w, h, boxes: new Map([[n.id, { x: 0, y: 0, w, h }]]), routes: new Map() }; }
-    if (n.kind !== "frame") return { w: LABEL_W, h: ICON + LABEL_H, boxes: new Map([[n.id, { x: OVERHANG, y: 0, w: ICON, h: ICON }]]), routes: new Map() };
+    if (n.kind !== "frame") { const { width: w } = size(n); return { w: LABEL_W, h: w + LABEL_H, boxes: new Map([[n.id, { x: (LABEL_W - w) / 2, y: 0, w, h: w }]]), routes: new Map() }; }
     const inner = await arrange(n.id, n.children);
     const w = Math.max(inner.w + 2 * PAD, LABEL_W + 2 * PAD, headerWidth(n)), h = inner.h + HEADER_H + 8 + PAD;
     const out: Piece = { w, h, boxes: new Map([[n.id, { x: 0, y: 0, w, h }]]), routes: new Map() };
@@ -104,7 +104,7 @@ export async function layout(view: View): Promise<Placed> {
   };
 
   const arrange = async (scope: string, list: VNode[]): Promise<Piece> => {
-    if (!list.some((c) => tied.has(c.id))) return pack(await Promise.all(list.map(single)));
+    if (!list.some((c) => tied.has(c.id))) return pack(await Promise.all(list.map(single)), row(list));
     const edges: ElkExtendedEdge[] = (scopes.get(scope) ?? []).map((e) => ({ id: e.id, sources: [e.from], targets: [e.to] }));
     const result: ElkNode = await elk.layout({ id: "root", children: await children(scope, list), edges, layoutOptions: ROOT_OPTIONS });
     const out: Piece = { w: result.width ?? 0, h: result.height ?? 0, boxes: new Map(), routes: new Map() };
@@ -139,11 +139,14 @@ function paste(into: Piece, piece: Piece, dx: number, dy: number): void {
   for (const [id, r] of piece.routes) into.routes.set(id, r.map((p) => ({ x: p.x + dx, y: p.y + dy })));
 }
 
+/** Small icons stand in a row of up to three: a subnet is a wide box, and a column of them would only make it tall. */
+const row = (list: VNode[]): number => (list.some((n) => n.node?.of) ? Math.min(3, list.length) * (LABEL_W + GAP) - GAP : 0);
+
 /** Shelves from left to right. The order is kept, and the width tends towards a 16:10 ratio. */
-function pack(items: Piece[]): Piece {
+function pack(items: Piece[], least = 0): Piece {
   const out: Piece = { w: 0, h: 0, boxes: new Map(), routes: new Map() };
   const area = items.reduce((s, i) => s + (i.w + GAP) * (i.h + GAP), 0);
-  const limit = Math.max(Math.sqrt(area * 1.6), ...items.map((i) => i.w));
+  const limit = Math.max(least, Math.sqrt(area * 1.6), ...items.map((i) => i.w));
   let x = 0, y = 0, row = 0;
   for (const i of items) {
     if (x > 0 && x + i.w > limit) { x = 0; y += row + GAP; row = 0; }
@@ -157,11 +160,12 @@ function pack(items: Piece[]): Piece {
 }
 
 function size(n: VNode): { width: number; height: number } {
-  return n.kind === "closed" ? { width: Math.max(CLOSED_W, n.chips.length * 58 + (n.extra ? 56 : 0), headerWidth(n)), height: CLOSED_H } : { width: ICON, height: ICON };
+  if (n.kind !== "closed") { const side = n.node?.of ? SMALL : ICON; return { width: side, height: side }; }
+  return { width: Math.max(CLOSED_W, n.chips.length * 58 + (n.extra ? 56 : 0), headerWidth(n)), height: n.chips.length ? CLOSED_H : EMPTY_H };
 }
 
 /** How much space a node really takes, including its caption. */
 export function extent(n: Pick<PlacedNode, "kind" | "box">): Box {
   const { x, y, w, h } = n.box;
-  return n.kind === "frame" || n.kind === "closed" ? n.box : { x: x - OVERHANG, y, w: w + 2 * OVERHANG, h: h + LABEL_H };
+  return n.kind === "frame" || n.kind === "closed" ? n.box : { x: x - (LABEL_W - w) / 2, y, w: LABEL_W, h: h + LABEL_H };
 }

@@ -95,7 +95,7 @@ export class Tree {
 /** A stable order that does not depend on file order: the same code gives the same diagram. */
 function order(a: GNode, b: GNode): number {
   const tone = (n: GNode) => (n.tone === "public" ? 0 : n.tone === "private" ? 2 : 1);
-  return CAT_ORDER.indexOf(a.cat) - CAT_ORDER.indexOf(b.cat) || tone(a) - tone(b) || Number(b.container) - Number(a.container) || (a.id < b.id ? -1 : 1);
+  return Number(a.of !== undefined) - Number(b.of !== undefined) || CAT_ORDER.indexOf(a.cat) - CAT_ORDER.indexOf(b.cat) || tone(a) - tone(b) || Number(b.container) - Number(a.container) || (a.id < b.id ? -1 : 1);
 }
 
 /** The "Terraform" tab: modules and files are the frames, while VPCs and subnets become cards. */
@@ -147,15 +147,16 @@ export function autoOpen(tree: Tree, budget: number): Set<string> {
     for (const c of tree.children(id)) if (c.container) {
       // A closed frame around subnets would hide that they are separate, so it opens together with its network.
       if (c.type === GROUP) { open.add(c.id); add(c.id); continue; }
-      const key = tree.lens === "aws" ? [c.type, ...tree.leaves(c.id).map((l) => l.type).sort()].join("|") : c.id;
+      const key = tree.lens === "aws" ? [c.type, ...tree.leaves(c.id).filter((l) => !l.of).map((l) => l.type).sort()].join("|") : c.id;
       alike.set(key, [...(alike.get(key) ?? []), c]);
     }
     frontier.push(...alike.values());
   };
   add("");
   const cost = (id: string): number => {
-    // An empty subnet is a small box, so it must not close the network it belongs to.
-    const list = tree.children(id).filter((c) => !(tree.lens === "aws" && /subnet$/.test(c.type) && !tree.children(c.id).length)), leaves = list.filter((c) => !c.container).length;
+    // A subnet without resources of its own is a small box, so it must not close the network it belongs to.
+    // Small icons repeat what is already counted.
+    const list = tree.children(id).filter((c) => !c.of && !(tree.lens === "aws" && /subnet$/.test(c.type) && tree.children(c.id).every((x) => x.of))), leaves = list.filter((c) => !c.container).length;
     return list.filter((c) => c.type === GROUP).reduce((s, c) => s + cost(c.id), 0) + (tree.lens === "terraform" ? shownLeaves(list.length - leaves, limitOf(id)) : list.length - leaves) + shownLeaves(leaves, limitOf(id));
   };
   let visible = cost("");
@@ -203,12 +204,12 @@ export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph,
   // Among equals, the busiest ones stay visible: the lines are the point of the diagram.
   const degree = new Map<string, number>();
   for (const e of links) for (const id of [e.from, e.to]) degree.set(id, (degree.get(id) ?? 0) + 1);
-  const worth = (n: GNode): number => rank(n) + Math.min(60, 6 * [n, ...tree.inside(n.id)].reduce((s, x) => s + (degree.get(x.id) ?? 0), 0));
+  const worth = (n: GNode): number => (n.of ? -1000 : 0) + rank(n) + Math.min(60, 6 * [n, ...tree.inside(n.id)].reduce((s, x) => s + (degree.get(x.id) ?? 0), 0));
 
   const seatAll = (n: GNode, at: string) => { seat.set(n.id, at); for (const x of tree.inside(n.id)) seat.set(x.id, at); };
 
   const make = (n: GNode): VNode => {
-    visible++;
+    if (!n.of) visible++;
     const base = { id: n.id, node: n, title: n.title, merged: [], chips: [], extra: 0, tally: tally([n]), files: n.file ? [n.file] : [], children: [] };
     if (!n.container) { seat.set(n.id, n.id); return { ...base, kind: "card" }; }
     const kids = tree.children(n.id), inside = tree.inside(n.id);
@@ -282,8 +283,11 @@ export function lookOf(links: Pick<GEdge, "kind" | "change">[]): Pick<VEdge, "ki
 }
 
 function chipsOf(leaves: GNode[]): Chip[] {
-  const by = new Map<string, Chip & { weight: number }>();
+  const by = new Map<string, Chip & { weight: number }>(), own = new Set(leaves.filter((n) => !n.of).map((n) => n.id)), seen = new Set<string>();
   for (const n of leaves) {
+    // A resource in several subnets of a closed network is still one resource.
+    if (n.of && (own.has(n.of) || seen.has(n.of))) continue;
+    if (n.of) seen.add(n.of);
     const count = typeof n.count === "number" ? n.count : 1;
     const c = by.get(n.service);
     if (c) { c.count += count; c.ids.push(n.id); } else by.set(n.service, { type: n.type, short: n.short, label: n.service, cat: n.cat, count, ids: [n.id], weight: n.weight });
@@ -293,7 +297,7 @@ function chipsOf(leaves: GNode[]): Chip[] {
 
 function tally(nodes: GNode[]): Tally {
   const t: Tally = { added: 0, removed: 0, modified: 0, affected: 0 };
-  for (const n of nodes) if (n.change) t[n.change]++;
+  for (const n of nodes) if (n.change && !n.of) t[n.change]++;
   return t;
 }
 

@@ -399,6 +399,9 @@ export const PLACE_ATTRS: string[][] = [
     "subnet_id", "subnet_ids", "subnets", "vpc_zone_identifier", "vpc_subnet_ids", "subnet_mapping.subnet_id",
     "network_configuration.subnets", "vpc_config.subnet_ids", "vpc_options.subnet_ids",
     "broker_node_group_info.client_subnets", "ip_address.subnet_id", "compute_environment_order.compute_environment", "compute_environments", "db_subnet_group_name", "subnet_group_name", "cluster_subnet_group_name",
+    "neptune_subnet_group_name", "replication_subnet_group_id", "network_configuration.subnet_ids", "vpc_config.subnets", "vpc_settings.subnet_ids", "connect_settings.subnet_ids",
+    "vpc_configuration.subnet_ids", "application_configuration.vpc_configuration.subnet_ids", "endpoint_details.subnet_ids", "ec2_attributes.subnet_id", "ec2_attributes.subnet_ids",
+    "kafka_cluster.apache_kafka_cluster.vpc.subnets", "launch_specification.subnet_id",
   ],
   ["vpc_id", "vpc_config.vpc_id", "vpc.vpc_id"],
 ];

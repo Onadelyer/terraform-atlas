@@ -92,7 +92,7 @@ main { flex: 1; display: flex; min-height: 0; }
 .icon { display: grid; place-items: center; }
 .icon svg { display: block; }
 .icon.unknown { color: #fff; font-weight: 700; background: #5a6c86; }
-.caption { position: absolute; top: 64px; left: 50%; width: 124px; margin-left: -62px; text-align: center; }
+.caption { position: absolute; top: calc(100% + 4px); left: 50%; width: 124px; margin-left: -62px; text-align: center; }
 .caption b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 400; }
 .caption small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: 11px; color: var(--soft); }
 .caption.long small { -webkit-line-clamp: 1; }
@@ -103,7 +103,8 @@ main { flex: 1; display: flex; min-height: 0; }
 .chips { display: flex; justify-content: space-around; padding: 12px 6px 0; }
 .chip { display: flex; align-items: center; gap: 3px; padding: 3px; }
 button.chip:hover { background: #00000012; }
-.hollow { margin: 14px 0 0; text-align: center; color: var(--soft); }
+/* The same resource in one of its subnets: an outline, so that it does not look like one more resource. */
+.small .icon { height: 100%; border: 1px dashed currentColor; border-radius: 4px; background: #fff; }
 
 .sign { flex: none; font-weight: 700; }
 .sign.added { color: var(--add); } .sign.removed { color: var(--del); } .sign.modified, .sign.affected { color: var(--mod); }
