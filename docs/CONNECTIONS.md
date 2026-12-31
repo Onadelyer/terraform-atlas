@@ -112,7 +112,7 @@ The most important and most connected resources stay visible, and the rest go to
 
 ## Showing only some lines
 
-The Traffic, Events, Network access and Data buttons show or hide lines, and the diagram fits itself to them. Distances, frame sizes and proportions change, but it stays the same diagram: what was to the left of, or above, its neighbour stays there.
+The Traffic, Events, Network access and Data buttons show or hide lines, and the diagram fits itself to them. Distances, frame sizes and proportions change, but it stays the same diagram: what was to the left of, or above, its neighbour stays there. The top left corner and the zoom do not change, and everything moves smoothly together.
 
 The order comes from the layout with all connections. `src/core/fit.ts` then removes the space that hidden lines needed. When all lines are shown again, the diagram is exactly as before.
 

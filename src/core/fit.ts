@@ -16,13 +16,14 @@ const LINE_GAP = 10, LINE_NODE = 16, COLUMN_GAP = 44, PORT = 6, NEAR = 8;
 /**
  * Fits the diagram to the lines that are shown. It is still the same diagram: what was to the left of, or above,
  * something else stays there, and only the distances, the sizes of frames and the bends of lines change.
+ * The top left corner is fixed: things move towards it only as far as they have to.
  *
  * Every rule is "b is at least d further than a", and d is never more than the distance in the full diagram.
  * So the full diagram itself obeys all the rules, and a solution always exists.
  */
 export function fit(full: Placed, shown: ReadonlySet<string>): Placed {
   if (full.edges.every((e) => shown.has(e.id))) return full;
-  const edges = full.edges.filter((e) => shown.has(e.id)).map((e) => ({ ...e, points: straight(e.points) }));
+  const edges = full.edges.filter((e) => shown.has(e.id));
   return along("x", along("y", { ...full, edges }));
 }
 
@@ -56,6 +57,7 @@ function along(axis: Axis, d: Placed): Placed {
       list.push(run);
       lines.push({ from: run.v, to: run.v, low: at, high: at, start: run.start, end: run.end, edge: e.id });
     }
+    // A line that became straight keeps its points, so that the change can be animated.
     runs.set(e.id, list);
   }
 
@@ -83,7 +85,7 @@ function along(axis: Axis, d: Placed): Placed {
     rule(a.to, f.to, a.high - was[a.to]! + Math.min(f.high - a.high, PAD));
   }
   for (const [i, l] of lines.entries()) {
-    for (const m of lines.slice(i + 1)) if (m.edge !== l.edge && near(l, m)) { if (l.low <= m.low) before(l, m, LINE_GAP); else before(m, l, LINE_GAP); }
+    for (const m of lines.slice(i + 1)) if (l.end - l.start > 0.5 && m.end - m.start > 0.5 && m.edge !== l.edge && near(l, m)) { if (l.low <= m.low) before(l, m, LINE_GAP); else before(m, l, LINE_GAP); }
     for (const it of items.values()) {
       if (!near(l, it)) continue;
       const n = it.node!, b = side(n.box);
@@ -121,9 +123,15 @@ function along(axis: Axis, d: Placed): Placed {
     list.sort((p, q) => p.at - q.at).forEach((p, i) => same(vars.get(n.id)![0], p.v, length / 2 + (i - (list.length - 1) / 2) * step));
   }
 
+  // Contents keep their place inside a frame, for example in the middle, if there is room for that.
+  const keeps: Rule[][] = d.nodes.filter((n) => vars.has(n.parent)).map((n) => {
+    const a = vars.get(n.parent)![0], b = vars.get(n.id)![0], gap = was[b]! - was[a]!;
+    return [{ a, b, d: gap }, { a: b, b: a, d: -gap }];
+  });
+
   const least = [...items.values(), ...lines].map((i) => ({ v: i.from, d: was[i.from]! - i.low + Math.min(i.low, PAD) }));
   const ends = [...items.values(), ...lines].map((i) => ({ v: i.to, d: i.high - was[i.to]! + Math.min(size - i.high, PAD) }));
-  const { at, total } = solve(was, rules, wishes, least, ends, size, d.nodes.filter((n) => vars.get(n.id)![0] !== vars.get(n.id)![1]).sort((a, b) => b.depth - a.depth).map((n) => vars.get(n.id)!));
+  const { at, total } = solve(was, rules, wishes, keeps, least, ends, size, d.nodes.filter((n) => vars.get(n.id)![0] !== vars.get(n.id)![1]).sort((a, b) => b.depth - a.depth).map((n) => vars.get(n.id)!));
 
   const moved = new Map<string, PlacedNode>(d.nodes.map((n) => {
     const [a, b] = vars.get(n.id)!, low = at[a]!, box = X ? { ...n.box, x: low, ...(a !== b && { w: at[b]! - low }) } : { ...n.box, y: low, ...(a !== b && { h: at[b]! - low }) };
@@ -147,25 +155,13 @@ function reroute(e: PlacedEdge, axis: Axis, at: number[], old: Map<string, Place
     const a = old.get(id)!.box, b = now.get(id)!.box, p = e.points[i]![axis];
     out[i]![axis] = Math.abs(p - a[axis]) < Math.abs(p - a[axis] - a[len]) ? p - a[axis] + b[axis] : p - a[axis] - a[len] + b[axis] + b[len];
   }
-  return straight(out);
-}
-
-/** Removes the points where a line does not turn. */
-function straight(points: Point[]): Point[] {
-  const out: Point[] = [];
-  for (const p of points) {
-    const a = out.at(-2), b = out.at(-1);
-    if (b && Math.abs(b.x - p.x) < 0.5 && Math.abs(b.y - p.y) < 0.5) continue;
-    if (a && b && ((Math.abs(a.x - b.x) < 0.5 && Math.abs(b.x - p.x) < 0.5) || (Math.abs(a.y - b.y) < 0.5 && Math.abs(b.y - p.y) < 0.5))) out.pop();
-    out.push(p);
-  }
   return out;
 }
 
 interface Rule { a: number; b: number; d: number }
 
-/** The smallest diagram that obeys the rules. What still has room to move is put in the middle of that room. */
-function solve(was: number[], rules: Rule[], wishes: Rule[][], least: { v: number; d: number }[], ends: { v: number; d: number }[], size: number, frames: [number, number][]): { at: number[]; total: number } {
+/** The smallest diagram that obeys the rules, with everything as close to its old position as possible. */
+function solve(was: number[], rules: Rule[], wishes: Rule[][], keeps: Rule[][], least: { v: number; d: number }[], ends: { v: number; d: number }[], size: number, frames: [number, number][]): { at: number[]; total: number } {
   const next: Rule[][] = was.map(() => []), prev: Rule[][] = was.map(() => []);
   const add = (r: Rule) => { next[r.a]!.push(r); prev[r.b]!.push(r); };
   const drop = (r: Rule) => { next[r.a]!.splice(next[r.a]!.indexOf(r), 1); prev[r.b]!.splice(prev[r.b]!.indexOf(r), 1); };
@@ -187,26 +183,35 @@ function solve(was: number[], rules: Rule[], wishes: Rule[][], least: { v: numbe
   for (const s of least) low[s.v] = Math.max(low[s.v]!, s.d);
   rules.forEach(add);
   if (!push(low, was.map((_, i) => i))) return { at: was, total: size };
-  for (const w of wishes) {
-    const trial = [...low];
-    w.forEach(add);
-    if (push(trial, w.map((r) => r.a))) low = trial; else w.forEach(drop);
-  }
+  const grant = (list: Rule[][]) => {
+    for (const w of list) {
+      const trial = [...low];
+      w.forEach(add);
+      if (push(trial, w.map((r) => r.a))) low = trial; else w.forEach(drop);
+    }
+  };
+  grant(wishes);
 
   const total = Math.max(...ends.map((e) => low[e.v]! + e.d));
-  const high = was.map(() => total);
-  for (const e of ends) high[e.v] = Math.min(high[e.v]!, total - e.d);
-  const queue = was.map((_, i) => i);
-  for (let v = queue.pop(); v !== undefined; v = queue.pop()) for (const r of prev[v]!) {
-    const x = high[v]! - r.d;
-    if (x < high[r.a]! - 1e-6) { high[r.a] = x; queue.push(r.a); }
-  }
-  // The middle of two solutions is a solution too.
-  const at = low.map((x, i) => (x + high[i]!) / 2);
-  // Frames close up around their contents.
-  for (const [a, b] of frames) {
-    at[a] = Math.min(total, ...next[a]!.map((r) => at[r.b]! - r.d));
-    at[b] = Math.max(0, ...prev[b]!.map((r) => at[r.a]! + r.d));
-  }
+  const furthest = () => {
+    const high = was.map(() => total);
+    for (const e of ends) high[e.v] = Math.min(high[e.v]!, total - e.d);
+    const queue = was.map((_, i) => i);
+    for (let v = queue.pop(); v !== undefined; v = queue.pop()) for (const r of prev[v]!) {
+      const x = high[v]! - r.d;
+      if (x < high[r.a]! - 1e-6) { high[r.a] = x; queue.push(r.a); }
+    }
+    return high;
+  };
+  // From here on the size is decided.
+  limit.splice(0, limit.length, ...furthest());
+  grant(keeps);
+  const high = furthest();
+  // Everything stays where it was, unless there is no room for it any more or a neighbour pushes it.
+  const at = low.map((x, i) => Math.max(x, Math.min(was[i]!, high[i]!)));
+  limit.splice(0, limit.length, ...high);
+  if (!push(at, was.map((_, i) => i))) at.splice(0, at.length, ...low);
+  // The right and bottom sides of frames follow their contents.
+  for (const [, b] of frames) at[b] = Math.max(0, ...prev[b]!.map((r) => at[r.a]! + r.d));
   return { at, total };
 }
