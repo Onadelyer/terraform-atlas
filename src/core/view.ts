@@ -14,7 +14,7 @@ export interface ViewState {
   full: string[];
   /** Stacks of identical resources shown item by item. */
   split: string[];
-  /** Which lines are drawn. This does not affect the view: hiding lines must not move anything. */
+  /** Which lines are drawn. This does not affect the view, only the distances: see fit.ts. */
   kinds: EdgeKind[];
 }
 

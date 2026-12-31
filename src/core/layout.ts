@@ -10,7 +10,8 @@ export interface Placed { nodes: PlacedNode[]; edges: PlacedEdge[]; width: numbe
 
 /** An icon with a caption below it, as in draw.io. The node's frame is the icon itself, so lines attach to it. */
 export const ICON = 60, LABEL_W = 124, LABEL_H = 52;
-const HEADER_H = 34, PAD = 20, GAP = 20, CLOSED_W = 216, CLOSED_H = 84, OVERHANG = (LABEL_W - ICON) / 2;
+export const HEADER_H = 34, PAD = 20, GAP = 20;
+const CLOSED_W = 216, CLOSED_H = 84, OVERHANG = (LABEL_W - ICON) / 2;
 
 // A CommonJS module arrives differently in Node and in an esbuild bundle.
 const Elk = ((ElkModule as unknown as { default?: typeof ElkModule }).default ?? ElkModule) as typeof ElkModule;
@@ -38,11 +39,13 @@ const ROOT_OPTIONS: LayoutOptions = {
 const FRAME_OPTIONS = (n: VNode): LayoutOptions => ({
   "elk.padding": `[top=${HEADER_H + 8},left=${PAD},bottom=${PAD},right=${PAD}]`,
   "elk.nodeSize.constraints": "MINIMUM_SIZE",
-  "elk.nodeSize.minimum": `(${Math.max(LABEL_W + 4 * PAD, headerWidth(n))},${HEADER_H + ICON})`,
+  "elk.nodeSize.minimum": `(${Math.max(LABEL_W + 4 * PAD, frameWidth(n))},${HEADER_H + ICON})`,
 });
+/** The least width of a frame. */
+export const frameWidth = (n: Pick<VNode, "node" | "title">): number => Math.max(LABEL_W + 2 * PAD, headerWidth(n));
 const HEADER_MAX = 420;
 /** The title of a frame must be readable: two subnets that differ only in the last word must not look the same. */
-function headerWidth({ node, title }: VNode): number {
+function headerWidth({ node, title }: Pick<VNode, "node" | "title">): number {
   const small = node?.subtitle ? Math.min(node.subtitle.length, 18) * 6 + 6 : 0;
   return Math.min(HEADER_MAX, 66 + [node?.service, title].filter(Boolean).join(": ").length * 6.6 + (node?.count === undefined ? 0 : 26) + small);
 }

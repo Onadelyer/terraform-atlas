@@ -560,6 +560,8 @@ function panelBody(): (Node | string)[] | undefined {
 function show(next: Scene): void {
   const first = !scene, before = scene;
   const anchorBox = (sc: Scene | undefined) => sc?.nodes.find((n) => n.id === next.anchor)?.box;
+  // The diagram fits itself to the chosen lines. What the person is looking at stays in place.
+  if (before && before.lens === next.lens && before.kinds.join() !== next.kinds.join() && camera.touched) next.anchor = inView(before);
   const was = next.anchor && anchorBox(before), now = next.anchor && anchorBox(next);
   scene = next;
   drawBar(next);
@@ -579,10 +581,16 @@ function show(next: Scene): void {
     camera.move({ k, x: x + (was.x - now.x) * k, y: y + (was.y - now.y) * k }, true);
   } else if (first) camera.fit({ x: 0, y: 0, w: next.width, h: next.height }, 1, false);
   else if (next.focus) focusOn(next.focus);
-  // Showing or hiding lines changes only the lines: the camera stays where it is.
-  else if (!camera.touched && !(before && before.lens === next.lens && before.kinds.join() !== next.kinds.join())) fitAll();
+  else if (!camera.touched) fitAll();
   const visible = next.nodes.filter((n) => n.kind === "card" && !n.data!.virtual).length;
   status.replaceChildren(h("span", {}, `Resources: ${next.total}${next.lens === "terraform" ? `, on screen ${visible}` : ""}`), ...next.notes.map((n) => h("span", { class: "note" }, n)));
+}
+
+/** The resource closest to the middle of the screen. */
+function inView(sc: Scene): string {
+  const { x, y, k } = camera.view, cx = (stage.clientWidth / 2 - x) / k, cy = (stage.clientHeight / 2 - y) / k;
+  const far = ({ box: b }: Scene["nodes"][number]) => Math.hypot(b.x + b.w / 2 - cx, b.y + b.h / 2 - cy);
+  return sc.nodes.filter((n) => n.kind !== "frame").sort((a, b) => far(a) - far(b))[0]?.id ?? "";
 }
 
 function focusOn(ids: string[]): void {
