@@ -169,6 +169,8 @@ function tallyText(sc: Scene): HTMLElement {
 const drawn = new Map<string, HTMLElement>();
 
 function draw(sc: Scene): void {
+  cancelAnimationFrame(motion);
+  world.classList.remove("morph");
   const keep = new Set<string>();
   for (const n of sc.nodes) {
     // A frame and a card look different, so the element is recreated on expansion.
@@ -191,16 +193,70 @@ function draw(sc: Scene): void {
   for (const [key, el] of drawn) if (!keep.has(key)) { el.remove(); drawn.delete(key); }
   // Inner frames must be above outer ones.
   for (const n of sc.nodes) if (n.kind === "frame") drawn.get(`${n.id}|frame`)!.style.zIndex = String(n.depth);
+  shape.boxes = new Map(sc.nodes.map((n) => [n.id, n.box]));
   drawEdges(sc);
   empty.hidden = sc.nodes.length > 0;
   if (!sc.nodes.length) empty.textContent = sc.lens === "aws" ? "No AWS resources found here. Check the Terraform tab or open the folder with the root module." : "There are no resources here. Open the folder with the Terraform root module.";
   paint();
 }
 
-function place(el: HTMLElement, n: SceneNode): void {
-  el.style.transform = `translate(${n.box.x}px, ${n.box.y}px)`;
-  el.style.width = `${n.box.w}px`;
-  el.style.height = `${n.box.h}px`;
+function place(el: HTMLElement, { box: b }: Pick<SceneNode, "box">): void {
+  el.style.transform = `translate(${b.x}px, ${b.y}px)`;
+  el.style.width = `${b.w}px`;
+  el.style.height = `${b.h}px`;
+}
+
+type Spot = { x: number; y: number };
+/** Where everything is on the screen right now, also in the middle of a movement. */
+const shape = { boxes: new Map<string, SceneNode["box"]>(), routes: new Map<string, Spot[]>(), marks: new Map<string, Spot>() };
+let motion = 0;
+const FADE = 120, MOVE = 450;
+
+/**
+ * Shows the same diagram with other lines. Hidden lines fade out, then icons, frames and lines move together,
+ * and then new lines appear. The top left corner and the zoom do not change.
+ */
+function morph(sc: Scene): void {
+  const from = { boxes: new Map(shape.boxes), routes: new Map(shape.routes), marks: new Map(shape.marks) };
+  const ids = new Set(sc.edges.map((e) => e.id)), shownBefore = [...lines.querySelectorAll<SVGGElement>(".edge:not(.leaving)")];
+  const was = new Set(shownBefore.map((g) => g.dataset.id)), leaving = shownBefore.filter((g) => !ids.has(g.dataset.id!));
+  draw(sc);
+  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const to = { boxes: new Map(shape.boxes), routes: new Map(shape.routes), marks: new Map(shape.marks) };
+  const paths = [...lines.querySelectorAll<SVGGElement>(".edge")].map((g) => ({ id: g.dataset.id!, paths: g.querySelectorAll("path"), mark: g.querySelector(".many"), g }));
+  for (const { g, id } of paths) if (!was.has(id)) g.classList.add("entering");
+  for (const g of leaving) { g.classList.remove("entering"); g.classList.add("leaving"); lines.append(g); }
+  world.classList.add("morph");
+
+  const mix = (a: number, b: number, t: number) => a + (b - a) * t, spot = (a: Spot, b: Spot, t: number): Spot => ({ x: mix(a.x, b.x, t), y: mix(a.y, b.y, t) });
+  const step = (t: number) => {
+    for (const n of sc.nodes) {
+      const b = to.boxes.get(n.id)!, a = from.boxes.get(n.id) ?? b, box = { ...spot(a, b, t), w: mix(a.w, b.w, t), h: mix(a.h, b.h, t) };
+      shape.boxes.set(n.id, box);
+      place(drawn.get(`${n.id}|${n.kind}`)!, { box });
+    }
+    for (const p of paths) {
+      const b = to.routes.get(p.id)!, old = from.routes.get(p.id), a = was.has(p.id) && old?.length === b.length ? old : b, points = b.map((q, i) => spot(a[i]!, q, t));
+      shape.routes.set(p.id, points);
+      for (const path of p.paths) path.setAttribute("d", route(points));
+      const end = to.marks.get(p.id);
+      if (!p.mark || !end) continue;
+      const mark = spot(a === b ? end : from.marks.get(p.id) ?? end, end, t);
+      shape.marks.set(p.id, mark);
+      p.mark.setAttribute("transform", `translate(${mark.x} ${mark.y})`);
+    }
+  };
+  let start: number | undefined;
+  const frame = (time: number) => {
+    start ??= time;
+    const t = Math.min(1, Math.max(0, (time - start - FADE) / MOVE));
+    step((1 - Math.cos(Math.PI * t)) / 2);
+    if (t < 1) { motion = requestAnimationFrame(frame); return; }
+    for (const g of leaving) g.remove();
+    world.classList.remove("morph");
+  };
+  step(0);
+  motion = requestAnimationFrame(frame);
 }
 
 function nodeElement(n: SceneNode): HTMLElement {
@@ -299,9 +355,12 @@ function drawEdges(sc: Scene): void {
   lines.setAttribute("height", String(sc.height));
   const defs = s("defs", {}, ...ARROWS.map((k) => s("marker", { id: `arrow-${k}`, class: `arrow ${k}`, viewBox: "0 0 10 8", refX: 10, refY: 4, markerWidth: 10, markerHeight: 8, markerUnits: "userSpaceOnUse", orient: "auto" }, s("path", { d: "M0 0 10 4 0 8 2.5 4z" }))));
   const taken: { x: number; y: number }[] = [];
+  shape.routes = new Map(sc.edges.map((e) => [e.id, e.points]));
+  shape.marks.clear();
   lines.replaceChildren(defs, ...sc.edges.map((e) => {
     const d = route(e.points), look = e.change === "added" || e.change === "removed" ? e.change : e.kind;
     const mid = e.members.length > 1 ? middle(e.points, taken) : { x: 0, y: 0 };
+    if (e.members.length > 1) shape.marks.set(e.id, mid);
     const g = s("g", { class: `edge ${e.kind}${e.change ? ` ${e.change}` : ""}`, "data-id": e.id },
       s("path", { class: "hit", d }), s("path", { class: "line", d, ...(!e.both && { "marker-end": `url(#arrow-${look})` }) }),
       e.members.length > 1 && s("g", { class: "many", transform: `translate(${mid.x} ${mid.y})` }, s("circle", { r: 9 }), s("text", { dy: 4 }, String(e.members.length))),
@@ -559,13 +618,12 @@ function panelBody(): (Node | string)[] | undefined {
 function show(next: Scene): void {
   const first = !scene, before = scene;
   const anchorBox = (sc: Scene | undefined) => sc?.nodes.find((n) => n.id === next.anchor)?.box;
-  // The diagram fits itself to the chosen lines. What the person is looking at stays in place.
-  if (before && before.lens === next.lens && before.kinds.join() !== next.kinds.join() && camera.touched) next.anchor = inView(before);
+  const relined = before !== undefined && before.lens === next.lens && before.kinds.join() !== next.kinds.join();
   const was = next.anchor && anchorBox(before), now = next.anchor && anchorBox(next);
   scene = next;
   drawBar(next);
   drawTime(next);
-  draw(next);
+  if (relined) morph(next); else draw(next);
   // The found resource may have been part of another icon.
   if (next.focus?.length === 1 && selected?.kind === "node") selected = { kind: "node", id: next.focus[0]! };
   if (selected?.kind === "edge" && !next.edges.some((e) => e.id === selected!.id)) selected = undefined;
@@ -580,16 +638,15 @@ function show(next: Scene): void {
     camera.move({ k, x: x + (was.x - now.x) * k, y: y + (was.y - now.y) * k }, true);
   } else if (first) camera.fit({ x: 0, y: 0, w: next.width, h: next.height }, 1, false);
   else if (next.focus) focusOn(next.focus);
-  else if (!camera.touched) fitAll();
+  // Other lines do not move the camera, unless the diagram has grown beyond the screen.
+  else if (!camera.touched && !(relined && fits(next))) fitAll();
   const visible = next.nodes.filter((n) => n.kind === "card" && !n.data!.virtual).length;
   status.replaceChildren(h("span", {}, `Resources: ${next.total}${next.lens === "terraform" ? `, on screen ${visible}` : ""}`), ...next.notes.map((n) => h("span", { class: "note" }, n)));
 }
 
-/** The resource closest to the middle of the screen. */
-function inView(sc: Scene): string {
-  const { x, y, k } = camera.view, cx = (stage.clientWidth / 2 - x) / k, cy = (stage.clientHeight / 2 - y) / k;
-  const far = ({ box: b }: Scene["nodes"][number]) => Math.hypot(b.x + b.w / 2 - cx, b.y + b.h / 2 - cy);
-  return sc.nodes.filter((n) => n.kind !== "frame").sort((a, b) => far(a) - far(b))[0]?.id ?? "";
+function fits(sc: Scene): boolean {
+  const { x, y, k } = camera.view;
+  return x + sc.width * k <= stage.clientWidth + 1 && y + sc.height * k <= stage.clientHeight + 1;
 }
 
 function focusOn(ids: string[]): void {
