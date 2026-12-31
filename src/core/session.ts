@@ -1,5 +1,6 @@
 import { awsGraph, CLOUD, type AwsGraph } from "./aws.ts";
 import type { EdgeKind } from "./catalog.ts";
+import { fit } from "./fit.ts";
 import { blockOf, type CodeBlock, type GEdge, type GNode, type Graph } from "./graph.ts";
 import { layout, type Box, type Placed, type Point } from "./layout.ts";
 import { buildView, initialState, lookOf, reveal, Tree, type Chip, type Lens, type Tally, type VEdge, type ViewState } from "./view.ts";
@@ -62,7 +63,7 @@ export type Command =
 export class Session {
   private graph: Graph;
   private state: ViewState;
-  /** The finished layout. Choosing which lines to show reuses it, so that nothing moves. */
+  /** The layout with all lines. The diagram with only some of them is made from it, so the order never changes. */
   private arranged?: Promise<{ graph: Omit<AwsGraph, "alias" | "copies">; tree: Tree; placed: Placed }> | undefined;
 
   constructor(graph: Graph, budget: number) {
@@ -121,9 +122,10 @@ export class Session {
 
   async scene(hint: { anchor?: string; focus?: string[] } = {}): Promise<Scene> {
     const { lens } = this.state, kinds: EdgeKind[] = lens === "aws" ? this.state.kinds : ["ref"];
-    const { graph, tree, placed } = await (this.arranged ??= this.arrange());
+    const { graph, tree, placed: full } = await (this.arranged ??= this.arrange());
     const placeOf = (id: string) => tree.ancestors(id).reverse().map((a) => tree.nodes.get(a)!).filter((a) => a.id !== CLOUD).map((a) => a.title || a.service).join(" / ");
     const edges = new Map(graph.edges.map((e) => [e.id, e]));
+    const placed = fit(full, new Set(full.edges.filter((e) => e.members.some((id) => kinds.includes(edges.get(id)!.kind))).map((e) => e.id)));
     const real = [...tree.nodes.values()].filter((n) => !n.virtual);
     const tally: Tally = { added: 0, removed: 0, modified: 0, affected: 0 };
     for (const n of real) if (n.change) tally[n.change]++;
