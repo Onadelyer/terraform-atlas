@@ -97,14 +97,10 @@ provider "aws" {
 resource "aws_sns_topic" "${r}" { provider = aws.${r} }
 resource "aws_guardduty_detector" "${r}" { provider = aws.${r} }`).join("\n") + extra;
 
-test("three equal regions are one frame that can be split; a different one stays apart", async () => {
+test("equal regions stay separate frames", async () => {
   const source = await graphOf(regions(["eu-west-1", "eu-west-2", "eu-west-3", "us-east-1"], `\nresource "aws_sqs_queue" "q" { provider = aws.us-east-1 }`));
   const frames = (g: AwsGraph) => [...g.nodes.values()].filter((n) => n.type === "region").map((n) => n.title).sort();
-  const g = awsGraph(source);
-  assert.deepEqual(frames(g), ["3 regions with the same setup", "us-east-1"]);
-  const stack = [...g.nodes.values()].find((n) => n.id.startsWith("stack:"))!;
-  assert.equal([...g.nodes.values()].filter((n) => n.parent === stack.id).length, 2);
-  assert.deepEqual(frames(awsGraph(source, new Set([stack.id]))), ["eu-west-1", "eu-west-2", "eu-west-3", "us-east-1"]);
+  assert.deepEqual(frames(awsGraph(source)), ["eu-west-1", "eu-west-2", "eu-west-3", "us-east-1"]);
 });
 
 test("a busy 'more' card states the number of its connections instead of drawing them", async () => {

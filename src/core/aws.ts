@@ -1,19 +1,21 @@
 import { isKnown, typeDef, type EdgeKind } from "./catalog.ts";
-import { KIND_RANK, type Change, type GEdge, type GNode, type Graph } from "./graph.ts";
+import { blockOf, KIND_RANK, type Change, type GEdge, type GNode, type Graph } from "./graph.ts";
 import { mergeReasons } from "./snippet.ts";
 
 /**
  * The AWS architecture derived from the Terraform graph, as an engineer would draw it.
+ * One resource in AWS is one icon or frame, even if the code repeats it with `count`. Only parts that
+ * cannot exist without their owner are drawn as the owner: rules of an event bus, instances of Aurora.
  * Addresses, modules, variables and supporting resources stay on the Terraform tab.
  */
 export const CLOUD = "cloud", USERS = "users";
 
-/** How many identical neighbouring resources become one icon with a number. */
-const STACK = 4;
-const VPC = /^aws_(default_)?vpc$/, SUBNET = /^(aws_(default_)?subnet|tier)$/, BALANCER = /^aws_(a|e)?lb$/;
+export const GROUP = "subnets";
+const VPC = /^aws_(default_)?vpc$/, SUBNET = /^aws_(default_)?subnet$/, BALANCER = /^aws_(a|e)?lb$/;
+/** They always work in one subnet. If several fit, we do not know which one it is. */
+const SINGLE = new Set(["aws_instance", "aws_nat_gateway"]);
 const STORES = new Set(["database", "storage"]);
-/** On diagrams this is one service, no matter how many rules or secrets it holds. */
-const HUBS = new Set(["aws_cloudwatch_event_rule", "aws_scheduler_schedule", "aws_secretsmanager_secret", "aws_ecr_repository"]);
+const RULE = "aws_cloudwatch_event_rule";
 const LABELS: Record<string, string> = {
   aws_cloudwatch_event_rule: "EventBridge", aws_cloudwatch_event_bus: "EventBridge", aws_scheduler_schedule: "EventBridge Scheduler",
   aws_rds_cluster: "Aurora", aws_rds_cluster_instance: "Aurora", aws_autoscaling_group: "EC2 Auto Scaling", aws_lb: "Load Balancer",
@@ -24,21 +26,27 @@ const LABELS: Record<string, string> = {
 export interface AwsGraph extends Graph {
   /** Where to find a resource that was merged into another one. */
   alias: Map<string, string>;
+  /** A repeated resource → all its icons. */
+  copies: Map<string, string[]>;
 }
 
-/** At least this many equal regions become one frame. */
-const REGIONS = 3;
-
-/** `split`: stacks the person asked to see item by item. */
-export function awsGraph(source: Graph, split: ReadonlySet<string> = new Set()): AwsGraph {
-  const nodes = new Map<string, GNode>(), into = new Map<string, string>();
+export function awsGraph(source: Graph): AwsGraph {
+  const nodes = new Map<string, GNode>(), into = new Map<string, string>(), repeated = new Map<string, string[]>();
   const linked = new Set(source.edges.filter((e) => e.kind !== "ref").flatMap((e) => [e.from, e.to]));
   let hidden = 0;
 
   for (const n of source.nodes.values()) {
     if (n.type === "group") continue;
     if (!belongs(n, linked)) { hidden++; continue; }
-    nodes.set(n.id, asAws(n));
+    const node = asAws(n), copies = n.copies;
+    if (!copies) { nodes.set(n.id, n.type === "tier" ? together(node) : node); continue; }
+    const { count: _, copies: __, ...one } = node, zone = SUBNET.test(one.type);
+    if (zone) nodes.set(n.id, together({ ...one, title: tidy(n.name, one.service) }));
+    for (const c of copies) {
+      const { change: ___, ...rest } = one, change = c.change === undefined ? n.change : c.change;
+      nodes.set(c.id, { ...rest, id: c.id, title: zone ? tidy(c.name, one.service) : c.name, facts: c.facts, subtitle: c.facts.map(([, v]) => v).join(" · "), places: c.places, ...(change && { change }) });
+    }
+    repeated.set(n.id, copies.map((c) => c.id));
   }
 
   const lookup = (id: string | undefined): string | undefined => {
@@ -49,66 +57,35 @@ export function awsGraph(source: Graph, split: ReadonlySet<string> = new Set()):
     for (let at = id; at; at = source.nodes.get(at)?.parent) { const hit = lookup(at); if (hit) return hit; }
     return undefined;
   };
+  /** All icons of a resource. */
+  const ends = (id: string): string[] => [...new Set((repeated.get(id) ?? [id]).flatMap((x) => lookup(x) ?? []))];
   const absorb = (host: GNode, guests: GNode[]) => {
     for (const g of guests) { if (g.id === host.id) continue; into.set(g.id, host.id); nodes.delete(g.id); }
     nodes.set(host.id, combine(host, guests));
   };
 
-  // Subnets with the same purpose in different zones are drawn as one frame.
-  for (const t of [...nodes.values()].filter((n) => n.type === "tier")) {
-    const zones = [...nodes.values()].filter((n) => n.parent === t.id && SUBNET.test(n.type));
-    absorb({ ...t, type: "aws_subnet", virtual: false, count: sum(zones) }, zones);
-  }
+  settle(source, nodes, parentOf);
   // A database cluster is one database, not a frame with instances.
   for (const c of [...nodes.values()].filter((n) => n.type === "aws_rds_cluster")) {
     const own = [...nodes.values()].filter((n) => n.parent === c.id);
-    const { count: _, ...rest } = c;
-    absorb({ ...rest, ...(sum(own) > 1 && { count: sum(own) }) }, own);
-  }
-  for (const n of nodes.values()) {
-    const parent = parentOf(n.parent);
-    if (parent) n.parent = parent; else delete n.parent;
+    if (own.length) absorb({ ...c, title: [c.title, own.length > 1 && `${own.length} instances`].filter(Boolean).join(", ") }, own);
   }
   // A rule belongs to its bus.
   for (const e of source.edges) {
-    const bus = nodes.get(lookup(e.from) ?? ""), rule = nodes.get(lookup(e.to) ?? "");
-    if (bus?.type === "aws_cloudwatch_event_bus" && rule?.type === "aws_cloudwatch_event_rule") absorb(bus, [rule]);
+    for (const from of ends(e.from)) for (const to of ends(e.to)) { const bus = nodes.get(from), rule = nodes.get(to);
+    if (bus?.type === "aws_cloudwatch_event_bus" && rule?.type === RULE) absorb(bus, [rule]); }
   }
-  for (const list of groupBy([...nodes.values()].filter((n) => HUBS.has(n.type)), (n) => `${n.type}|${n.parent ?? ""}`).values()) {
-    if (list.length > 1) absorb({ ...plain(list[0]!), id: `hub:${list[0]!.type}|${list[0]!.parent ?? ""}` }, list);
+  // Rules without a bus of their own belong to the default one, and an account has only one of those.
+  for (const list of groupBy([...nodes.values()].filter((n) => n.type === RULE), (n) => n.parent ?? "").values()) {
+    if (list.length > 1) absorb({ ...plain(list[0]!), id: `bus:${list[0]!.parent ?? ""}`, title: `default bus, ${list.length} rules` }, list);
   }
 
-  for (const n of nodes.values()) for (const s of n.spans) {
+  for (const n of nodes.values()) if (n.places.length > 1 && !SUBNET.test(n.type) && !SINGLE.has(n.type)) for (const s of n.places) {
     const zone = nodes.get(lookup(s) ?? "");
-    if (zone && zone.id !== n.parent && zone.id !== n.id && !(zone.usedBy ??= []).includes(n.service)) zone.usedBy.push(n.service);
-  }
-  for (const list of sameRegions(nodes, convert(source, nodes, lookup))) {
-    const [first, ...others] = list as [Map<string, GNode>, ...Map<string, GNode>[]];
-    const region = first.get("")!, id = `stack:${region.id}`, names = list.map((r) => r.get("")!.title);
-    if (split.has(id)) continue;
-    absorb({ ...plain(region), id, service: "", title: `${list.length} regions with the same setup`, subtitle: names.join(", ") }, list.map((r) => r.get("")!));
-    for (const [key, n] of first) if (key) {
-      absorb({ ...n, title: n.title.replaceAll(region.title, "").replace(/[ _-]+$/, "").trim() }, others.map((r) => r.get(key)!));
-    }
-    for (const n of nodes.values()) if (n.parent === region.id) n.parent = id;
+    if (zone && zone.id !== n.id && SUBNET.test(zone.type) && !(zone.usedBy ??= []).includes(n.service)) zone.usedBy.push(n.service);
   }
 
-  let edges = convert(source, nodes, lookup);
-  // Identical resources with identical neighbours: one icon with a number.
-  const around = new Map<string, string[]>();
-  for (const e of edges) {
-    around.set(e.from, [...(around.get(e.from) ?? []), `>${e.to}${e.kind}`]);
-    around.set(e.to, [...(around.get(e.to) ?? []), `<${e.from}${e.kind}`]);
-  }
-  const sign = (n: GNode) => [n.type, n.parent, n.change, ...(around.get(n.id) ?? []).sort()].join("|");
-  let stacked = false;
-  for (const [key, list] of groupBy([...nodes.values()].filter((n) => !n.container && n.type !== "module"), sign)) {
-    const id = `stack:${key}`;
-    if (list.length < STACK || split.has(id)) continue;
-    absorb({ ...plain(list[0]!), id, count: sum(list) }, list);
-    stacked = true;
-  }
-  if (stacked) edges = convert(source, nodes, lookup);
+  let edges = convert(source, nodes, ends);
 
   if (nodes.size) {
     const cloud = virtual(CLOUD, "AWS Cloud", true);
@@ -125,44 +102,52 @@ export function awsGraph(source: Graph, split: ReadonlySet<string> = new Set()):
   ];
   const alias = new Map<string, string>();
   for (const id of into.keys()) { const at = lookup(id); if (at) alias.set(id, at); }
-  return { ...source, nodes, edges, notes, alias };
+  for (const [id, list] of repeated) if (!nodes.has(id)) { const at = lookup(list[0]); if (at) alias.set(id, at); }
+  return { ...source, nodes, edges, notes, alias, copies: new Map([...repeated.keys()].map((id) => [id, ends(id)])) };
 }
 
 /**
- * Regions with the same resources and the same connections, for example a security baseline switched on everywhere.
- * Each group lists its regions as "place inside the region" → node.
+ * Finds the frame of every node. A resource in one subnet is drawn in that subnet. A resource in several subnets
+ * is drawn next to them, in a frame around the subnets of one tier, and that frame exists only for this.
  */
-function sameRegions(nodes: Map<string, GNode>, edges: GEdge[]): Map<string, GNode>[][] {
-  const regions = [...nodes.values()].filter((n) => n.type === "region");
-  if (regions.length < REGIONS) return [];
-  const home = new Map<string, { region: GNode; key: string }>();
-  const parts = regions.map((region) => {
-    const inside = new Map([["", region]]);
-    const walk = (parent: string, path: string) => {
-      const seen = new Map<string, number>();
-      for (const n of [...nodes.values()].filter((x) => x.parent === parent).sort((a, b) => (a.id.replaceAll(region.title, "") < b.id.replaceAll(region.title, "") ? -1 : 1))) {
-        const name = `${path}/${n.type}:${n.title.replaceAll(region.title, "")}`, i = seen.get(name) ?? 0;
-        seen.set(name, i + 1);
-        inside.set(`${name}#${i}`, n);
-        home.set(n.id, { region, key: `${name}#${i}` });
-        walk(n.id, `${name}#${i}`);
-      }
-    };
-    walk(region.id, "");
-    return inside;
-  });
-  const lines = new Map<GNode, string[]>();
-  for (const e of edges) {
-    const a = home.get(e.from), b = home.get(e.to);
-    const end = (x: typeof a, id: string, self: GNode) => (x?.region === self ? x.key : id);
-    for (const region of new Set([a?.region, b?.region])) if (region) lines.set(region, [...(lines.get(region) ?? []), `${end(a, e.from, region)}→${end(b, e.to, region)} ${e.kind}`]);
+function settle(source: Graph, nodes: Map<string, GNode>, parentOf: (id: string | undefined) => string | undefined): void {
+  const all = [...nodes.values()], around = new Map<string, string>();
+  const up = (id: string | undefined): string[] => { const out: string[] = []; for (let at = id; at && !out.includes(at); at = nodes.get(at)?.parent) out.push(at); return out; };
+  const home = (n: GNode): string | undefined => {
+    const [first, ...rest] = [...new Set(n.places)].filter((id) => id !== n.id && nodes.has(id)).map(up);
+    return first ? first.find((id) => rest.every((r) => r.includes(id))) : parentOf(source.nodes.get(blockOf(n.id))?.parent);
+  };
+  const assign = (n: GNode, parent: string | undefined) => { if (parent && parent !== n.id) n.parent = parent; else delete n.parent; };
+
+  const frames = all.filter((n) => n.type === GROUP), zones = all.filter((n) => SUBNET.test(n.type));
+  for (const n of all) if (n.container && n.type !== GROUP && !SUBNET.test(n.type)) assign(n, home(n));
+  for (const z of zones) {
+    const block = blockOf(z.id), tier = source.nodes.get(block)?.parent;
+    assign(z, home(z));
+    if (block !== z.id && nodes.has(block)) around.set(z.id, block);
+    if (tier?.startsWith("tier:")) around.set(block === z.id ? z.id : block, tier);
   }
-  const groups = new Map<string, Map<string, GNode>[]>();
-  for (const p of parts) {
-    const region = p.get("")!, sign = JSON.stringify([region.change, [...p].map(([k, n]) => [k, n.count, n.change, n.tone]), (lines.get(region) ?? []).sort()]);
-    if (p.size > 1) groups.set(sign, [...(groups.get(sign) ?? []), p]);
+  // A frame around subnets makes sense only when they are all in one network.
+  for (const f of frames) {
+    const own = zones.filter((z) => around.get(z.id) === f.id || around.get(around.get(z.id) ?? "") === f.id);
+    const nets = new Set(own.map((z) => z.parent));
+    if (own.length > 1 && nets.size === 1) assign(f, own[0]!.parent); else nodes.delete(f.id);
   }
-  return [...groups.values()].filter((g) => g.length >= REGIONS);
+  for (const [id, frame] of around) { const n = nodes.get(id), f = nodes.get(frame); if (n && f) n.parent = f.id; }
+  for (const n of all) if (nodes.has(n.id) && !n.container) assign(n, home(n));
+  const inner = (f: GNode) => up(f.id).length;
+  for (const f of frames.filter((x) => nodes.has(x.id)).sort((a, b) => inner(b) - inner(a))) {
+    const kids = [...nodes.values()].filter((n) => n.parent === f.id);
+    if (kids.some((n) => !SUBNET.test(n.type) && n.type !== GROUP)) continue;
+    for (const k of kids) assign(k, f.parent);
+    nodes.delete(f.id);
+  }
+}
+
+/** The frame around several subnets of one tier. */
+function together(n: GNode): GNode {
+  const { count: _, copies: __, change: ___, ...rest } = n;
+  return { ...rest, type: GROUP, virtual: true, service: `${n.service}s`, subtitle: "", facts: [], changes: [], print: new Map() };
 }
 
 function belongs(n: GNode, linked: Set<string>): boolean {
@@ -176,14 +161,14 @@ function belongs(n: GNode, linked: Set<string>): boolean {
 function asAws(n: GNode): GNode {
   const type = n.aws || n.type, def = n.aws ? typeDef(type) : undefined;
   const { count, ...rest } = n;
-  const zone = SUBNET.test(type);
-  const service = type === "aws_route53_zone" && n.tone === "private" ? "Route 53 private zone" : zone ? (n.tone === "public" ? "Public subnet" : n.tone === "private" ? "Private subnet" : "Subnet") : (LABELS[type] ?? def?.label ?? n.service);
+  const zone = SUBNET.test(type) || type === "tier";
+  const service = type === "aws_route53_zone" && n.tone === "private" ? "Route 53 private zone" : zone ? (n.tone === "public" ? "Public subnet" : n.tone === "private" ? "Private subnet" : "Subnet") + (count === "?" ? "s" : "") : (LABELS[type] ?? def?.label ?? n.service);
   return {
     ...rest, type, service, title: n.name, subtitle: n.facts.map(([, v]) => v).join(" · "), print: new Map(),
     ...(def && { cat: def.cat, short: def.short, weight: def.weight }),
     ...(n.type === "module" && !n.aws && { service: "External module", title: n.title }),
     container: VPC.test(type) || zone || type === "region",
-    ...(type === "region" && place(n.title)), ...(type === "tier" && { title: tidy(n.title, service) }), ...(zone && type !== "tier" && { title: tidy(n.name, service) }),
+    ...(type === "region" && place(n.title)), ...(zone && { title: tidy(type === "tier" ? n.title : n.name, service) }),
     // An unknown count is only visible after a plan; it says nothing about the architecture.
     ...(typeof count === "number" && { count }),
   };
@@ -197,17 +182,17 @@ function place(title: string): Partial<GNode> {
 
 /** "Public subnet: public subnets" says the same thing twice, and "Private subnet: private subnets client" hides the important word. */
 function tidy(name: string, service: string): string {
-  const known = [...service.toLowerCase().split(" "), "subnets", "ids?"].join("|");
-  return name.replace(new RegExp(`^((${known})([ _-]+|$))+`, "i"), "").replace(new RegExp(`([ _-]+(${known}))+$`, "i"), "");
+  const known = [...service.toLowerCase().split(" "), "subnets?", "ids?"].join("|");
+  return name.replace(/subnets?(?=\d)/i, "").replace(new RegExp(`^((${known})([ _-]+|$))+`, "i"), "").replace(new RegExp(`([ _-]+(${known}))+$`, "i"), "").replace(/([ _-])subnets?[ _-]/i, "$1");
 }
 
 function plain(n: GNode): GNode {
   const { count: _, change: _c, ...rest } = n;
-  return { ...rest, title: "", subtitle: "", facts: [], details: [], badges: [], changes: [], open: [], spans: [], file: "", line: 0 };
+  return { ...rest, title: "", subtitle: "", facts: [], details: [], badges: [], changes: [], open: [], places: [], file: "", line: 0 };
 }
 
 function combine(host: GNode, guests: GNode[]): GNode {
-  const all = [...(host.members ? [] : host.file && !host.id.startsWith("tier:") ? [host] : []), ...guests];
+  const all = [...(host.members ? [] : host.file ? [host] : []), ...guests];
   const changes = new Set(guests.map((g) => g.change));
   const [only] = changes;
   const change: Change | undefined = host.change ?? (changes.size > 1 ? "modified" : only);
@@ -224,8 +209,6 @@ function combine(host: GNode, guests: GNode[]): GNode {
   };
 }
 
-const sum = (list: GNode[]): number => list.reduce((s, n) => s + (typeof n.count === "number" ? n.count : 1), 0);
-
 function groupBy(list: GNode[], key: (n: GNode) => string): Map<string, GNode[]> {
   const out = new Map<string, GNode[]>();
   for (const n of list) out.set(key(n), [...(out.get(key(n)) ?? []), n]);
@@ -235,24 +218,23 @@ function groupBy(list: GNode[], key: (n: GNode) => string): Map<string, GNode[]>
 function virtual(id: string, title: string, container: boolean): GNode {
   return {
     id, type: id, container, virtual: true, external: false, cat: "edge", service: "", short: "", title, name: "", facts: [], subtitle: "", weight: 100,
-    module: "", open: [], spans: [], badges: [], details: [], file: "", line: 0, changes: [], print: new Map(),
+    module: "", open: [], places: [], badges: [], details: [], file: "", line: 0, changes: [], print: new Map(),
   };
 }
 
 /** Keeps only what represents a flow of requests, events or data. */
-function convert(source: Graph, nodes: Map<string, GNode>, lookup: (id: string) => string | undefined): GEdge[] {
+function convert(source: Graph, nodes: Map<string, GNode>, ends: (id: string) => string[]): GEdge[] {
   const out = new Map<string, GEdge & { states: Set<Change | undefined> }>();
   const balanced = new Set(source.edges.filter((e) => e.kind === "traffic").map((e) => e.from));
   const above = (id: string): string[] => { const p = nodes.get(id)?.parent; return p ? [p, ...above(p)] : []; };
-  for (const e of source.edges) {
-    const from = lookup(e.from), to = lookup(e.to);
-    if (!from || !to || from === to || above(from).includes(to) || above(to).includes(from)) continue;
+  for (const e of source.edges) for (const [from, to] of pairs(e, source, ends)) {
+    if (from === to || above(from).includes(to) || above(to).includes(from)) continue;
     const a = nodes.get(from)!, b = nodes.get(to)!;
     const kind = meaning(e, a, b, balanced);
     if (!kind) continue;
     const id = `${from}→${to}`, was = source.nodes.get(e.from);
     // After EventBridge rules are merged, the line remembers which rule created it.
-    const rule = was && from !== e.from && HUBS.has(was.type) ? [[was.name, ...was.facts.map(([, v]) => v)].filter(Boolean).join(", ")] : [];
+    const rule = was?.type === RULE && from !== e.from ? [[was.name, ...was.facts.map(([, v]) => v)].filter(Boolean).join(", ")] : [];
     const notes = [...rule, ...e.notes.filter((n) => !/reference|^IAM$|_/.test(n))].filter(Boolean);
     const hit = out.get(id);
     if (!hit) { out.set(id, { id, from, to, kind, notes, via: [...e.via], reasons: e.reasons, states: new Set([e.change]) }); continue; }
@@ -270,6 +252,18 @@ function convert(source: Graph, nodes: Map<string, GNode>, lookup: (id: string) 
     const [only] = states, change = states.size === 1 ? only : "modified";
     return { ...e, ...(change && { change }) };
   });
+}
+
+/** Which icon is connected to which. `count.index` in the code that creates the connection pairs the copies one to one. */
+function pairs(e: GEdge, source: Graph, ends: (id: string) => string[]): [string, string][] {
+  const from = source.nodes.get(e.from)?.copies, to = source.nodes.get(e.to)?.copies;
+  if (!from || !to) return ends(e.from).flatMap((a) => ends(e.to).map((b): [string, string] => [a, b]));
+  const oneToOne = e.reasons.some((r) => r.steps.some((s) => s.hits.some((h) => /\b(count\.index|each\.(key|value))\b/.test(s.lines[h - s.start] ?? ""))));
+  return from.flatMap((a, i) => to.flatMap((b, j) => {
+    if (Object.entries(a.at).some(([k, v]) => b.at[k] !== undefined && b.at[k] !== v)) return [];
+    if (oneToOne && i % to.length !== j % from.length) return [];
+    return ends(a.id).flatMap((x) => ends(b.id).map((y): [string, string] => [x, y]));
+  }));
 }
 
 function meaning(e: GEdge, a: GNode, b: GNode, balanced: Set<string>): EdgeKind | undefined {

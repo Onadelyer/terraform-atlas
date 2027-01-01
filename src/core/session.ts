@@ -1,7 +1,7 @@
 import { awsGraph, CLOUD, type AwsGraph } from "./aws.ts";
 import type { EdgeKind } from "./catalog.ts";
 import { fit } from "./fit.ts";
-import type { CodeBlock, GEdge, GNode, Graph } from "./graph.ts";
+import { blockOf, type CodeBlock, type GEdge, type GNode, type Graph } from "./graph.ts";
 import { layout, type Box, type Placed, type Point } from "./layout.ts";
 import { buildView, initialState, lookOf, reveal, Tree, type Chip, type Lens, type Tally, type VEdge, type ViewState } from "./view.ts";
 
@@ -55,7 +55,6 @@ export type Command =
   | { type: "toggle"; id: string; open: boolean }
   | { type: "reveal"; ids: string[] }
   | { type: "more"; parent: string }
-  | { type: "split"; id: string }
   | { type: "lens"; lens: Lens }
   | { type: "kinds"; kinds: EdgeKind[] }
   | { type: "reset" };
@@ -65,7 +64,7 @@ export class Session {
   private graph: Graph;
   private state: ViewState;
   /** The layout with all lines. The diagram with only some of them is made from it, so the order never changes. */
-  private arranged?: Promise<{ graph: Omit<AwsGraph, "alias">; tree: Tree; placed: Placed }> | undefined;
+  private arranged?: Promise<{ graph: Omit<AwsGraph, "alias" | "copies">; tree: Tree; placed: Placed }> | undefined;
 
   constructor(graph: Graph, budget: number) {
     this.graph = graph;
@@ -80,7 +79,7 @@ export class Session {
   /** What we draw: the AWS architecture, or the Terraform code with its references. */
   private drawn(): AwsGraph {
     const { graph, state } = this;
-    return state.lens === "aws" ? awsGraph(graph, new Set(state.split)) : { ...graph, edges: graph.refs, alias: new Map() };
+    return state.lens === "aws" ? awsGraph(graph) : { ...graph, edges: graph.refs, alias: new Map(), copies: new Map() };
   }
 
   apply(cmd: Command): { anchor?: string; focus?: string[] } {
@@ -89,19 +88,10 @@ export class Session {
     switch (cmd.type) {
       case "toggle": this.state = { ...s, open: { ...s.open, [cmd.id]: cmd.open } }; return { anchor: cmd.id };
       case "more": this.state = { ...s, full: [...s.full, cmd.parent] }; return cmd.parent ? { anchor: cmd.parent } : {};
-      case "split": {
-        // The person asked to see it, so all containers on the path stay open despite the budget.
-        const ids = this.drawn().nodes.get(cmd.id)?.members?.map((m) => m.id) ?? [];
-        this.state = { ...s, split: [...s.split, cmd.id] };
-        this.state = reveal(new Tree(this.drawn(), s.lens), this.state, ids);
-        return { focus: ids };
-      }
       case "reveal": {
-        // The searched resource may have been merged with others: we split the stack and show the rest where it is.
-        const before = this.drawn().alias, stacks = cmd.ids.map((id) => before.get(id)).filter((id) => id?.startsWith("stack:")) as string[];
-        this.state = { ...s, split: [...new Set([...s.split, ...stacks])] };
-        const { alias, ...graph } = this.drawn(), ids = [...new Set(cmd.ids.map((id) => alias.get(id) ?? id))];
-        this.state = reveal(new Tree(graph, s.lens), this.state, ids);
+        // The searched resource may be drawn as several icons or as a part of another one.
+        const { alias, copies, ...graph } = this.drawn(), ids = [...new Set(cmd.ids.flatMap((id) => copies.get(id) ?? [alias.get(id) ?? id]))];
+        this.state = reveal(new Tree(graph, s.lens), s, ids);
         return { focus: ids };
       }
       // Frames differ between lenses, so decisions from one lens do not apply to the other, but do not disturb it either.
@@ -115,7 +105,7 @@ export class Session {
   inspect(id: string): Inspection {
     const g = this.drawn(), n = g.nodes.get(id);
     const get = (at: string): CodeBlock | undefined => {
-      const b = g.code(at);
+      const b = g.code(blockOf(at));
       return b && { ...b, inputs: b.inputs.map((i) => ({ ...i, links: [...new Map(i.links.map((l) => [g.alias.get(l.id) ?? l.id, l])).entries()].map(([to, l]) => {
         const node = g.nodes.get(to);
         return { id: node ? to : "", label: node ? [node.service, node.title].filter(Boolean).join(" ") : l.label };
@@ -125,8 +115,8 @@ export class Session {
     return { ...(main && { main }), parts: all(n?.details.map((d) => d.id) ?? []), members: all(n?.members?.map((m) => m.id) ?? []) };
   }
 
-  private async arrange(): Promise<{ graph: Omit<AwsGraph, "alias">; tree: Tree; placed: Placed }> {
-    const { alias: _, ...graph } = this.drawn(), tree = new Tree(graph, this.state.lens);
+  private async arrange(): Promise<{ graph: Omit<AwsGraph, "alias" | "copies">; tree: Tree; placed: Placed }> {
+    const { alias: _, copies: __, ...graph } = this.drawn(), tree = new Tree(graph, this.state.lens);
     return { graph, tree, placed: await layout(buildView(graph, this.state, tree)) };
   }
 

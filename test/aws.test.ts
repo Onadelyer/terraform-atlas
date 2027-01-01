@@ -18,13 +18,14 @@ test("shop: users → gateway → load balancer → application → database", a
   assert.ok(!has(g, "aws_lb.public", "access", "aws_instance.worker"), "the load balancer does not send requests to the worker");
 });
 
-test("shop: subnets in two zones are one frame with everything they contained", async () => {
-  const g = awsGraph(await shop());
-  const [zone, ...rest] = find(g, "Public subnet");
-  assert.equal(rest.length, 0);
-  assert.equal(zone!.count, 2);
-  assert.deepEqual([...g.nodes.values()].filter((n) => n.parent === zone!.id).map((n) => n.type).sort(), ["aws_lb", "aws_nat_gateway"]);
-  assert.equal(g.alias.get("module.network.aws_subnet.public_a"), zone!.id);
+test("shop: every subnet is a separate frame, and shared resources stand around them", async () => {
+  const g = awsGraph(await shop()), at = (id: string) => g.nodes.get(id)!;
+  assert.equal(find(g, "Public subnet").length, 2);
+  const [group] = find(g, "Public subnets");
+  assert.equal(at("module.app.aws_lb.public").parent, group!.id);
+  assert.equal(at("module.network.aws_nat_gateway.main").parent, "module.network.aws_subnet.public_a");
+  assert.deepEqual([0, 1, 2].map((i) => at(`module.app.aws_instance.worker[${i}]`).parent), [0, 1, 0].map((i) => `module.network.aws_subnet.app[${i}]`));
+  assert.deepEqual(at("module.network.aws_subnet.app[1]").usedBy, ["EC2 Auto Scaling"]);
   assert.ok([...g.nodes.values()].every((n) => !n.change), "no changes without a comparison");
 });
 
@@ -59,7 +60,7 @@ resource "aws_cloudwatch_event_target" "a" {\n  rule = aws_cloudwatch_event_rule
 resource "aws_cloudwatch_event_target" "b" {\n  rule = aws_cloudwatch_event_rule.b.name\n  arn = aws_lambda_function.b.arn\n}`));
   const [db] = find(g, "Aurora");
   assert.equal(db!.container, false);
-  assert.equal(db!.count, 2);
+  assert.equal(db!.title, "c, 2 instances");
   assert.equal(find(g, "EventBridge").length, 1);
   assert.equal(g.edges.length, 2);
   assert.ok(g.edges.some((e) => e.notes.includes("nightly")), "the line remembers the rule name");
@@ -68,21 +69,22 @@ resource "aws_cloudwatch_event_target" "b" {\n  rule = aws_cloudwatch_event_rule
 const farm = (n: number) => `resource "aws_vpc" "v" {}\nresource "aws_subnet" "s" { vpc_id = aws_vpc.v.id }\n` +
   Array.from({ length: n }, (_, i) => `resource "aws_instance" "srv${i}x" { subnet_id = aws_subnet.s.id }`).join("\n");
 
-test("identical servers become a stack, and search shows the right one", async () => {
-  const s = new Session(await graphOf(farm(10)), 40);
-  const first = await s.scene();
-  const stack = first.nodes.find((n) => n.data?.type === "aws_instance")!;
-  assert.equal(stack.data!.count, 10);
-  assert.ok(first.index.some((x) => x.id === "aws_instance.srv7x"));
+test("identical servers stay separate, and search opens the full list", async () => {
+  const s = new Session(await graphOf(farm(20)), 40);
+  const first = await s.scene(), servers = (x: typeof first) => x.nodes.filter((n) => n.data?.type === "aws_instance").length;
+  assert.equal(servers(first), 12);
+  assert.ok(first.nodes.some((n) => n.title === "8 more"));
   const hint = s.apply({ type: "reveal", ids: ["aws_instance.srv7x"] });
   assert.deepEqual(hint.focus, ["aws_instance.srv7x"]);
-  assert.ok((await s.scene(hint)).nodes.some((n) => n.id === "aws_instance.srv7x"));
+  assert.equal(servers(await s.scene(hint)), 20);
 });
 
-test("an added server is visible separately from the stack", async () => {
-  const g = awsGraph(mergeGraphs(await graphOf(farm(9)), await graphOf(farm(10))));
-  const servers = [...g.nodes.values()].filter((n) => n.type === "aws_instance");
-  assert.deepEqual(servers.map((n) => [n.count ?? 1, n.change]).sort(), [[1, "added"], [9, undefined]]);
+test("an added server is visible separately", async () => {
+  const states = (g: AwsGraph) => [...g.nodes.values()].filter((n) => n.type === "aws_instance").map((n) => n.change ?? "same").sort();
+  assert.deepEqual(states(awsGraph(mergeGraphs(await graphOf(farm(2)), await graphOf(farm(3))))), ["added", "same", "same"]);
+  const counted = (n: number) => graphOf(`resource "aws_instance" "web" { count = ${n} }`);
+  assert.deepEqual(states(awsGraph(mergeGraphs(await counted(2), await counted(3)))), ["added", "same", "same"]);
+  assert.deepEqual(states(awsGraph(mergeGraphs(await counted(3), await counted(1)))), ["removed", "removed", "same"]);
 });
 
 test("the Terraform tab shows literal references", async () => {
@@ -95,11 +97,3 @@ test("the Terraform tab shows literal references", async () => {
   assert.ok(!scene.nodes.some((n) => n.id === CLOUD || n.id === USERS));
 });
 
-test("'show separately' expands a stack even beyond the budget", async () => {
-  const s = new Session(await graphOf(farm(10)), 5);
-  s.apply({ type: "toggle", id: "aws_subnet.s", open: true });
-  const stack = (await s.scene()).nodes.find((n) => n.id.startsWith("stack:"))!;
-  s.apply({ type: "reset" });
-  const scene = await s.scene(s.apply({ type: "split", id: stack.id }));
-  assert.equal(scene.nodes.filter((n) => n.data?.type === "aws_instance").length, 10);
-});

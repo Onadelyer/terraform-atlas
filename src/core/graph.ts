@@ -44,8 +44,10 @@ export interface GNode {
   tone?: "public" | "private";
   /** Ports open to the whole internet. */
   open: string[];
-  /** Subnets the resource spans. */
-  spans: string[];
+  /** Exact subnets or networks the resource works in: `aws_subnet.app[0]`. */
+  places: string[];
+  /** Repeated with `count` or `for_each`: what differs between the copies. */
+  copies?: Copy[];
   /** For a subnet: what works in it but is drawn in the frame around it, because it spans several subnets. */
   usedBy?: string[];
   badges: Badge[];
@@ -56,6 +58,20 @@ export interface GNode {
   changes: PropChange[];
   /** Attributes of the resource itself and its details, for comparing versions. */
   print: Map<string, string>;
+}
+
+/** One copy of a repeated resource. In AWS it is a separate resource, so the architecture draws it separately. */
+export interface Copy {
+  /** The full address, as Terraform writes it: `aws_subnet.app[0]`. */
+  id: string;
+  /** Repeated resource or module → which copy of it this is. */
+  at: Record<string, string>;
+  name: string;
+  facts: [string, string][];
+  subtitle: string;
+  places: string[];
+  /** The state of this copy when it differs from the whole resource. `null`: nothing changed. */
+  change?: Change | null;
 }
 
 export interface GEdge {
@@ -106,6 +122,8 @@ const BUILD = /^aws_(codebuild_project|codepipeline|codedeploy_app)$/;
 const POLICY_INPUT = /polic(y|ies)|statement/;
 /** More neighbours than this, and "one of them is the client" becomes a guess. */
 const MAX_NEAR = 2;
+/** So many separate icons help nobody, so the resource stays one icon with a number. */
+const MAX_COPIES = 100;
 const MAX_ACCESS_PAIRS = 400;
 export const KIND_RANK: EdgeKind[] = ["traffic", "event", "data", "access", "ref"];
 
@@ -129,6 +147,8 @@ class Builder {
   /** target group → the listeners that reference it. */
   private readonly listenersOf = new Map<string, Resource[]>();
   private readonly detailsOf = new Map<string, Resource[]>();
+  private readonly slotsOf = new Map<Module, Slot[]>();
+  private readonly scopes = new Map<string, Scope["copy"]>();
 
   constructor(project: Project) {
     this.project = project;
@@ -191,16 +211,47 @@ class Builder {
     return this.project.resources.get(id)?.module ?? this.project.modules.find((m) => m.address === id)?.parent ?? this.project.root;
   }
 
+  /** All copies of a module: it may be repeated together with the modules around it. */
+  private moduleSlots(m: Module): Slot[] {
+    let hit = this.slotsOf.get(m);
+    if (!hit) this.slotsOf.set(m, (hit = m.parent && m.call ? repeated(this.moduleSlots(m.parent), m.address, `module.${m.name}`, m.call, { module: m.parent, block: m.call }) : [{ id: "", at: {}, label: "", copy: {} }]));
+    return hit;
+  }
+
+  private copiesOf(slots: Slot[], id: string, block: Block, scope: Scope, def: TypeDef, fallback: string): Copy[] {
+    const list = slots.map((s): Copy => {
+      const own: Scope = { ...scope, copy: s.copy };
+      this.scopes.set(s.id, s.copy);
+      return { id: s.id, at: s.at, name: awsName(block, own, fallback, def), facts: factsOf(block, own, def), subtitle: subtitleOf(block, own, def), places: [] };
+    });
+    // Copies that are called the same can only be told apart by their number or key.
+    const same = new Set(list.map((c) => c.name)).size < list.length;
+    return same ? list.map((c, i) => ({ ...c, name: [c.name, slots[i]!.label].filter(Boolean).join(" ") })) : list;
+  }
+
+  /** The exact copies of a repeated container that a reference means. `at` is the copy we look from. */
+  private exact(id: string, picks: string[] | undefined, at: Record<string, string>): string[] {
+    const all = this.nodes.get(id)?.copies;
+    if (!all) return [id];
+    // Inside a repeated module, everything belongs to the same copy of the module.
+    const near = all.filter((c) => Object.entries(c.at).every(([k, v]) => k === id || at[k] === undefined || at[k] === v));
+    const list = near.length ? near : all;
+    const chosen = picks && list.filter((c, i) => picks.some((p) => c.at[id] === p || (/^\d+$/.test(p) && c.at[id] !== undefined && Number(p) >= list.length && Number(p) % list.length === i)));
+    return (chosen?.length ? chosen : list).map((c) => c.id);
+  }
+
   private toNode(r: Resource, def: TypeDef): GNode {
-    const scope: Scope = { module: r.module, block: r.block };
-    const subtitle = (def.subtitle ?? []).map((a) => shortText(pick(r.block, a)[0], scope)).filter(Boolean).join(" · ");
+    const slots = manyOf(r) ? repeated(this.moduleSlots(r.module), r.address, r.address.slice(r.module.address ? r.module.address.length + 1 : 0), r.block, { module: r.module, block: r.block }) : [];
+    const scope: Scope = { module: r.module, block: r.block, ...(slots.length === 1 && { copy: slots[0]!.copy }) };
+    const subtitle = subtitleOf(r.block, scope, def);
     const n = instances(r);
     return {
       ...blank(r.address, r.type, def), container: def.role === "container", external: r.mode === "data",
       title: title(r), name: awsName(r.block, scope, def.cat === "network" ? r.name : nameOf(r), def), facts: factsOf(r.block, scope, def),
       ...(isPrivateZone(r.type, r.block, scope) && { tone: "private" as const }), exposed: isExposed(r.type, r.block, scope), subtitle, module: r.module.address, file: r.block.file, line: r.block.line,
-      print: printOf(r.block, scope),
+      print: printOf(r.block, { module: r.module, block: r.block }),
       ...(n !== 1 && { count: n }),
+      ...(slots.length > 1 && { copies: this.copiesOf(slots, r.address, r.block, scope, def, def.cat === "network" ? r.name : nameOf(r)) }),
     };
   }
 
@@ -216,6 +267,7 @@ class Builder {
     const vpc = /(^|\/)vpc(\/|$)/.test(source);
     const def = vpc ? typeDef("aws_vpc") : { ...typeDef("module"), cat: "module" as const, label: `Module ${source}`, short: "MOD", weight: 50 };
     const n = instancesOfModule(m), real = vpc ? undefined : moduleType(source);
+    const slots = typeof n === "number" && n <= MAX_COPIES ? this.moduleSlots(m) : [];
     const base: GNode = {
       ...blank(m.address, vpc ? "aws_vpc" : "module", def), container: vpc, external: true, title: m.name,
       name: awsName(call, scope, m.name, real ? typeDef(real) : def), facts: vpc && known(attr(call, "cidr"), scope) ? [["CIDR", known(attr(call, "cidr"), scope)]] : [],
@@ -223,6 +275,7 @@ class Builder {
       subtitle: vpc ? shortText(attr(call, "cidr"), scope) : source, module: m.parent!.address,
       file: call.file, line: call.line, print: printOf(call, scope),
       ...(n !== 1 && { count: n }),
+      ...(slots.length > 1 && { copies: this.copiesOf(slots, m.address, call, scope, real ? typeDef(real) : def, m.name) }),
     };
     this.nodes.set(m.address, base);
     if (vpc) for (const a of call.attrs) if (/^[a-z]+_subnets$/.test(a.name)) this.moduleSubnets(m, a.name);
@@ -237,9 +290,11 @@ class Builder {
       this.nodes.set(id, {
         ...blank(id, "aws_subnet", def), container: true, external: true, title: name.replace(/_subnets$/, ""), name: name.replace(/_subnets$/, ""),
         facts: Array.isArray(size) ? [["CIDR", shortValue(size)]] : [],
-        subtitle: Array.isArray(size) ? shortValue(size) : "", parent: m.address, module: m.parent!.address,
+        subtitle: Array.isArray(size) ? shortValue(size) : "", parent: m.address, places: [m.address], module: m.parent!.address,
         tone: name.startsWith("public") ? "public" : "private", file: m.call!.file, line: m.call!.line,
-        ...(Array.isArray(size) && size.length > 1 && { count: size.length }),
+        ...(Array.isArray(size) ? size.length > 1 && { count: size.length, copies: size.map((v, i): Copy => ({
+          id: `${id}[${i}]`, at: { [id]: String(i) }, name: `${name.replace(/_subnets$/, "")} ${i + 1}`, facts: [["CIDR", shortValue(v)]], subtitle: shortValue(v), places: [m.address],
+        })) } : { count: "?" as const }),
       });
     }
     return id;
@@ -307,23 +362,23 @@ class Builder {
 
   // Placement
 
-  /** The container a reference points to. Through a subnet group we go to its subnets. */
-  private containers(t: Target): string[] {
+  /** The containers a reference points to, down to the exact copy. Through a subnet group we go to its subnets. */
+  private containers(t: Target, from: Record<string, string> = {}): string[] {
     if (t.kind === "module") {
       const node = this.nodes.get(t.module.address);
       if (node?.type !== "aws_vpc") return [];
       const m = /^([a-z]+)_subnet/.exec(t.output);
-      return [m ? this.moduleSubnets(t.module, `${m[1]}_subnets`) : node.id];
+      return this.exact(m ? this.moduleSubnets(t.module, `${m[1]}_subnets`) : node.id, m ? t.picks : undefined, from);
     }
     const r = t.resource;
-    if (/_subnet_group$/.test(r.type)) return this.at(r, "subnet_ids").flatMap((x) => this.containers(x));
-    if (r.type === "aws_batch_compute_environment") return this.at(r, "compute_resources.subnets").flatMap((x) => this.containers(x));
-    if (r.mode === "data") return this.externalContainer(r);
-    return this.nodes.get(r.address)?.container ? [r.address] : [];
+    if (/_subnet_group$/.test(r.type)) return this.at(r, "subnet_ids").flatMap((x) => this.containers(x, from));
+    if (r.type === "aws_batch_compute_environment") return this.at(r, "compute_resources.subnets").flatMap((x) => this.containers(x, from));
+    if (r.mode === "data") return this.externalContainer(r, t.picks, from);
+    return this.nodes.get(r.address)?.container ? this.exact(r.address, t.picks, from) : [];
   }
 
   /** `data "aws_vpc"`: the network was created elsewhere, but our resources live in it. */
-  private externalContainer(r: Resource): string[] {
+  private externalContainer(r: Resource, picks: string[] | undefined, from: Record<string, string>): string[] {
     const type = { aws_vpc: "aws_vpc", aws_subnet: "aws_subnet", aws_subnets: "aws_subnet", aws_subnet_ids: "aws_subnet" }[r.type];
     if (!type) return [];
     // `data "aws_subnet" { id = aws_subnet.app.id }` is that same subnet, not a new one.
@@ -331,31 +386,35 @@ class Builder {
     if (known.length) return known;
     if (!this.nodes.has(r.address)) {
       const node = this.toNode({ ...r, type }, typeDef(type));
+      // `data "aws_subnets"` finds several subnets, but how many is unknown.
+      if (type !== r.type) { node.count = "?"; delete node.copies; }
       this.nodes.set(r.address, node);
       if (type === "aws_subnet") {
-        const parent = this.refs(r).flatMap((t) => this.containers(t)).find((c) => this.nodes.get(c)?.type === "aws_vpc");
-        if (parent) node.parent = parent;
+        const parent = this.refs(r).flatMap((t) => this.containers(t)).find((c) => this.nodes.get(blockOf(c))?.type === "aws_vpc");
+        if (parent) { node.parent = blockOf(parent); node.places = [parent]; }
       }
     }
-    return [r.address];
+    return this.exact(r.address, picks, from);
   }
 
   private place(node: GNode, block: Block, scope: Scope): void {
-    const via = (path: string) => pick(block, path).flatMap((e) => targets(e, scope)).flatMap((t) => this.containers(t)).filter((c) => c !== node.id);
+    const find = (group: string[], own: Scope, at: Record<string, string>) =>
+      uniq(group.flatMap((path) => pick(block, path)).flatMap((e) => targets(e, own)).flatMap((t) => this.containers(t, at)).filter((c) => blockOf(c) !== node.id));
     for (const group of PLACE_ATTRS) {
-      const found = uniq(group.flatMap(via));
+      const found = find(group, scope, {});
       if (!found.length) continue;
-      if (found.length > 1) node.spans = found;
-      const parent = this.commonAncestor(found);
+      node.places = found;
+      for (const c of node.copies ?? []) c.places = find(group, { ...scope, copy: this.scopes.get(c.id) }, c.at);
+      const parent = this.commonAncestor(uniq(found.map(blockOf)));
       if (parent && parent !== node.id) node.parent = parent;
       return;
     }
     // A default subnet never names its network: it is always the default one of the same region.
     const home = node.type === "aws_default_subnet" && [...this.nodes.values()].find((n) => n.type === "aws_default_vpc" && n.module === node.module);
-    if (home) { node.parent = home.id; return; }
+    if (home) { node.parent = home.id; node.places = [home.id]; return; }
     // The network is not specified directly, but the security group belongs to a specific VPC.
     const vpc = blockTargets(block, scope.module).flatMap((t) => (t.kind === "resource" && t.resource.type === "aws_security_group" ? this.at(t.resource, "vpc_id") : [])).flatMap((t) => this.containers(t))[0];
-    if (vpc && vpc !== node.id) node.parent = vpc;
+    if (vpc && blockOf(vpc) !== node.id) { node.parent = blockOf(vpc); node.places = [vpc]; }
   }
 
   private placeContainers(): void {
@@ -376,8 +435,8 @@ class Builder {
         // EFS does not know its own network: its mount targets do.
         if (!n.parent) {
           const c = uniq((this.detailsOf.get(n.id) ?? []).filter((d) => d.type === "aws_efs_mount_target").flatMap((d) => this.at(d, "subnet_id")).flatMap((t) => this.containers(t)));
-          const parent = c.length ? this.commonAncestor(c) : undefined;
-          if (parent) n.parent = parent;
+          const parent = c.length ? this.commonAncestor(uniq(c.map(blockOf))) : undefined;
+          if (parent) { n.parent = parent; n.places = c; }
         }
         continue;
       }
@@ -844,7 +903,7 @@ class Builder {
 function blank(id: string, type: string, def: TypeDef): GNode {
   return {
     id, type, container: false, virtual: false, external: false, cat: def.cat, service: def.label, short: def.short, title: id, name: "", facts: [],
-    subtitle: "", weight: def.weight, module: "", open: [], spans: [], badges: [], details: [], file: "", line: 0, changes: [], print: new Map(),
+    subtitle: "", weight: def.weight, module: "", open: [], places: [], badges: [], details: [], file: "", line: 0, changes: [], print: new Map(),
   };
 }
 
@@ -887,6 +946,10 @@ function title(r: Resource): string {
 function known(e: Expr | undefined, scope: Scope): string {
   const v = e && evaluate(e, scope);
   return v === undefined || v === null || JSON.stringify(v).includes("${") ? "" : shortValue(v);
+}
+
+function subtitleOf(block: Block, scope: Scope, def: TypeDef): string {
+  return (def.subtitle ?? []).map((a) => shortText(pick(block, a)[0], scope)).filter(Boolean).join(" · ");
 }
 
 function factsOf(block: Block, scope: Scope, def: TypeDef): [string, string][] {
@@ -937,6 +1000,28 @@ function printOf(block: Block, scope: Scope, prefix = "", out = new Map<string, 
 export function maskChange(c: PropChange): PropChange {
   if (!SECRET.test(c.path)) return c;
   return { path: c.path, ...(c.before !== undefined && { before: "•••" }), ...(c.after !== undefined && { after: "•••" }) };
+}
+
+interface Slot { id: string; at: Record<string, string>; label: string; copy: NonNullable<Scope["copy"]> }
+
+/** The address without copies: `module.a["x"].aws_subnet.b[0]` → `module.a.aws_subnet.b`. */
+export function blockOf(id: string): string {
+  return id.replace(/\["[^"]*"\]|\[\d+\]/g, "");
+}
+
+const manyOf = (r: Resource): boolean => { const n = instances(r); return typeof n === "number" && n <= MAX_COPIES; };
+
+/** Every copy of a block inside every copy of its module. A single copy keeps the plain address. */
+function repeated(outer: Slot[], address: string, name: string, block: Block, scope: Scope): Slot[] {
+  const n = repeat(block, scope), each = attr(block, "for_each"), value = each && evaluate(each, scope);
+  const listed = each && follow(each, scope), entries = listed?.expr.k === "obj" ? listed.expr.entries.map((e) => evaluate(e.key, listed.scope)) : [];
+  const keys = Array.isArray(value) ? value.map(String) : value && typeof value === "object" ? Object.keys(value) : entries.every((k) => k !== undefined) ? entries.map(String) : [];
+  return outer.flatMap((o) => Array.from({ length: typeof n === "number" ? n : 1 }, (_, i): Slot => {
+    const key = keys[i], id = join(o.id, name);
+    const copy = each ? { ...(key !== undefined && { key }) } : { index: i };
+    if (n === 1 || n === "?") return { ...o, id, copy: n === "?" ? {} : copy };
+    return { id: `${id}[${key === undefined ? i : JSON.stringify(key)}]`, at: { ...o.at, [address]: key ?? String(i) }, label: [o.label, key ?? String(i + 1)].filter(Boolean).join(" "), copy };
+  }));
 }
 
 function repeat(block: Block, scope: Scope): number | "?" {
