@@ -94,9 +94,9 @@ jobs:
           gh auth setup-git
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git init -q store
+          # A clone, not "git init": it takes the hash algorithm (SHA-256) from the repository.
+          git clone -q --depth 1 --no-checkout "$GITHUB_SERVER_URL/$GH_REPO" store
           cd store
-          git remote add origin "$GITHUB_SERVER_URL/$GH_REPO"
           mkdir -p "pr-$PR"
           cp -R ../pictures "pr-$PR/$GITHUB_RUN_ID"
           rm "pr-$PR/$GITHUB_RUN_ID/comment.md"
