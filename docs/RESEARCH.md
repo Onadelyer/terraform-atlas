@@ -88,8 +88,8 @@ Other divisions remain labels. There is also a second **tab, "Terraform"**, wher
 ### 4.3 Placement rules
 
 1. A resource specifies one subnet → it is in that subnet.
-2. A resource specifies several subnets (ALB, ASG, RDS) → it is in the smallest container that covers them all.
-3. Subnets that differ only by zone (`private_a`, `private_b`) are combined into a virtual container, a **"subnet group"**. This is where a resource spanning both goes. Without it, the ALB and the database would fall straight into the VPC, and the difference between public and private would disappear.
+2. A resource specifies several subnets (ALB, ASG, RDS) → it is one wide box across them.
+3. Subnets that share a resource stand side by side, and the resource goes across them. Otherwise the ALB and the database would fall straight into the VPC, and the difference between public and private would disappear.
 4. A resource specifies only a VPC → it is in the VPC.
 5. There is no network (S3, SQS, Lambda without a VPC) → it is at the region level. Three or more resources of one category form a group: "Storage", "Messages and events".
 6. Region containers appear only if there is more than one region.

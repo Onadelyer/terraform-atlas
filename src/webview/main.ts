@@ -74,7 +74,7 @@ const kindBox = h("div", { class: "kinds", role: "group", "aria-label": "Which c
 bar.append(h("div", { class: "search" }, search, results), lensBox, kindBox,
   h("button", { class: "plain", title: "Restore the initial expansion", on: { click: () => command({ type: "reset" }) } }, "Reset expansion"),
   h("details", { class: "help" }, h("summary", {}, "How to use"), h("ul", {},
-    ...["Click an icon to see what it is connected to, with details on the right.", "Click an arrow to see the Terraform code that created it.", "The AWS tab shows the architecture; the Terraform tab shows what references what in the code.", "Double-click an icon to open its code.", "The plus and minus in a frame's corner expand and collapse it.",
+    ...["Click an icon to see what it is connected to, with details on the right.", "A wide box is one resource that works in all the subnets it covers.", "Click an arrow to see the Terraform code that created it.", "The AWS tab shows the architecture; the Terraform tab shows what references what in the code.", "Double-click an icon to open its code.", "The plus and minus in a frame's corner expand and collapse it.",
       "Click an icon in a collapsed frame to open the path to exactly those resources.", "The ‹ › arrows above the diagram step through the changes between commits.", "Scroll to move the canvas, or hold Ctrl or ⌘ and scroll to zoom."].map((t) => h("li", {}, t)))));
 
 let hits: Scene["index"] = [];
@@ -187,12 +187,12 @@ function draw(sc: Scene): void {
     } else {
       place(next, n);
       drawn.set(key, next);
-      (n.kind === "frame" ? frames : cards).append(next);
+      (n.kind === "frame" || n.column ? frames : cards).append(next);
     }
   }
   for (const [key, el] of drawn) if (!keep.has(key)) { el.remove(); drawn.delete(key); }
   // Inner frames must be above outer ones.
-  for (const n of sc.nodes) if (n.kind === "frame") drawn.get(`${n.id}|frame`)!.style.zIndex = String(n.depth);
+  for (const n of sc.nodes) if (n.kind === "frame" || n.column) drawn.get(`${n.id}|${n.kind}`)!.style.zIndex = String(n.depth);
   shape.boxes = new Map(sc.nodes.map((n) => [n.id, n.box]));
   drawEdges(sc);
   empty.hidden = sc.nodes.length > 0;
@@ -276,11 +276,16 @@ function iconElement(n: SceneNode): HTMLElement {
   const times = d.count === undefined ? "" : ` (×${d.count})`;
   const aws = scene!.lens === "aws", users = d.type === "users";
   const [main, second] = aws && d.service ? [d.service, n.title] : [n.title, d.service];
-  const hint = [[d.service, n.title].filter(Boolean).join(": ") + times, d.subtitle, !aws && d.count === "?" ? "The count will be known after terraform plan" : ""].filter(Boolean).join("\n");
-  const el = h("div", { class: `card${users ? " users" : ""}${d.change ? ` changed ${d.change}` : ""}`, role: "button", tabindex: 0, "data-id": n.id, title: hint, "aria-label": `${d.service} ${n.title}${times}` },
-    icon(d.type, 60),
+  const hint = [[d.service, n.title].filter(Boolean).join(": ") + times, d.subtitle, !aws && d.count === "?" ? "The count will be known after terraform plan" : "", n.spans && `One resource in ${d.across?.length} subnets`].filter(Boolean).join("\n");
+  const el = h("div", { class: `card${users ? " users" : ""}${n.spans ? " across" : ""}${d.change ? ` changed ${d.change}` : ""}`, role: "button", tabindex: 0, "data-id": n.id, title: hint, "aria-label": `${d.service} ${n.title}${times}${n.spans ? `, in ${d.across?.length} subnets` : ""}` },
+    ...(n.spans ? barParts(n.spans) : []), icon(d.type, n.spans ? 48 : 60),
     h("span", { class: `caption${(main + times).length > 20 ? " long" : ""}` }, h("b", {}, breakable(main + times)), second && h("small", {}, breakable(second))),
     d.change && h("span", { class: `mark ${d.change}`, title: CHANGE[d.change].label }, CHANGE[d.change].sign));
+  if (n.spans) {
+    // The name stands in the widest part, so it never covers a subnet that is not used.
+    const main = n.spans.reduce((a, b) => (b.w > a.w ? b : a));
+    for (const [k, v] of [["--tone", ICONS[d.type]?.color ?? "#5a6c86"], ["--left", `${main.x}px`], ["--wide", `${main.w}px`]] as const) el.style.setProperty(k, v);
+  }
   el.addEventListener("click", pick);
   el.addEventListener("dblclick", () => openCode(n));
   el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
@@ -294,24 +299,25 @@ const breakable = (text: string) => text.replace(/([_\-./])(?=\w)/g, "$1\u200b")
 
 /** A container: an AWS group frame, expanded or collapsed. */
 function groupElement(n: SceneNode): HTMLElement {
+  if (n.grid) return h("div", { class: "frame grid", "data-id": n.id });
   const d = n.data!, open = n.kind === "frame", look = groupLook(d.type, d.tone);
   const hollow = !open && !n.chips.length, fixed = d.type === "cloud";
   const toggle = () => { if (!hollow && !fixed) command({ type: "toggle", id: n.id, open: !open }); };
   const times = d.count === undefined ? "" : ` (×${d.count})`;
   const name = d.service && n.title && d.service !== n.title ? `${d.service}: ${n.title}` : n.title || d.service;
-  const head = h("div", { class: "head", title: `${name}${times}${d.subtitle ? `\n${d.subtitle}` : ""}${fixed || hollow ? "" : `\nDouble-click: ${open ? "collapse" : "expand"}`}` },
+  const head = h("div", { class: "head", title: `${name}${times}${d.subtitle ? `\n${d.subtitle}` : ""}${hollow ? "\nNo resources" : fixed ? "" : `\nDouble-click: ${open ? "collapse" : "expand"}`}` },
     look.icon && glyph(look.icon, look.color, 25),
     h("span", { class: "name" }, h("span", {}, name !== n.title && n.title && h("i", {}, `${d.service}: `), (n.title || d.service) + times), d.subtitle && h("small", {}, d.subtitle)),
     d.change && h("span", { class: `sign ${d.change}`, title: CHANGE[d.change].label }, CHANGE[d.change].sign), tallyMarks(n),
     !hollow && !fixed && h("button", { class: "toggle", "aria-expanded": open, title: open ? "Collapse" : "Expand", "aria-label": `${open ? "Collapse" : "Expand"} ${n.title}`, on: { click: (e: Event) => { e.stopPropagation(); toggle(); } } }, open ? "−" : "+"));
   const kind = ["aws_subnet", "aws_default_subnet"].includes(d.type) ? "subnet" : d.virtual ? "virtual" : "solid";
-  const el = h("div", { class: `${open ? "frame" : "card closed"} ${fixed ? "cloud" : kind}${d.tone ? ` ${d.tone}` : ""}${d.change ? ` changed ${d.change}` : ""}`, "data-id": n.id }, head,
-    !open && (hollow ? h("p", { class: "hollow" }, d.usedBy?.length ? `Used by ${d.usedBy.join(", ")}` : "No resources") : h("div", { class: "chips" }, ...n.chips.map((c) =>
+  const el = h("div", { class: `${open || n.column ? "frame" : "card closed"} ${fixed ? "cloud" : kind}${d.tone ? ` ${d.tone}` : ""}${d.change ? ` changed ${d.change}` : ""}`, "data-id": n.id }, head,
+    !open && !hollow && h("div", { class: "chips" }, ...n.chips.map((c) =>
       h("button", { class: "chip", title: `${c.label}: ${c.count}. Click to open the path to them`, "aria-label": `${c.label}: ${c.count}`, on: { click: (e: Event) => { e.stopPropagation(); command({ type: "reveal", ids: c.ids }); } } }, icon(c.type, 24), `×${c.count}`)),
-      n.extra > 0 && h("span", { class: "chip" }, `+${n.extra}`))));
+      n.extra > 0 && h("span", { class: "chip" }, `+${n.extra}`)));
   el.style.setProperty("--tone", look.color);
   if (fixed) return el;
-  const target = open ? head : el;
+  const target = open || n.column ? head : el;
   target.addEventListener("click", () => select({ kind: "node", id: n.id }));
   target.addEventListener("dblclick", toggle);
   return el;
@@ -340,6 +346,10 @@ function icon(type: string, size: number): Element {
   if (!ref.tile) return h("span", { class: "icon" }, glyph(ref.shape, ref.color, size));
   return h("span", { class: "icon", style: `background:${ref.color}` }, glyph(ref.shape, "#fff", size, 0.1));
 }
+
+/** The background of a wide box: a part for each run of neighbouring subnets, joined where a subnet is not used. */
+const barParts = (spans: NonNullable<SceneNode["spans"]>): HTMLElement[] => [...spans.slice(1).map((s, i) => { const from = spans[i]!.x + spans[i]!.w; return h("span", { class: "join", style: `left:${from}px;width:${s.x - from}px` }); }),
+  ...spans.map((s) => h("span", { class: "part-of", style: `left:${s.x}px;width:${s.w}px` }))];
 
 /** How many changes are hidden inside. The container's own change already has a separate sign. */
 function tallyMarks(n: SceneNode): HTMLElement | false {
@@ -417,7 +427,7 @@ function paint(hover?: string): void {
   const main = selected?.kind === "node" ? selected.id : hover;
   if (main) {
     lit.add(main);
-    for (const n of scene.nodes) if (n.kind !== "frame" && within(n, main)) lit.add(n.id);
+    for (const n of scene.nodes) if (n.kind !== "frame" && (within(n, main) || n.data?.across?.includes(main))) lit.add(n.id);
     for (const e of scene.edges) if (lit.has(e.from) || lit.has(e.to)) litEdges.add(e.id);
     for (const e of scene.edges) if (litEdges.has(e.id)) { lit.add(e.from); lit.add(e.to); }
   } else if (selected?.kind === "edge") {

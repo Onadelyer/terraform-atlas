@@ -4,6 +4,7 @@ import { mergeReasons } from "./snippet.ts";
 
 /**
  * The AWS architecture derived from the Terraform graph, as an engineer would draw it.
+ * A resource that works in several subnets is one wide box across them, see `settle` and grid.ts.
  * One resource in AWS is one icon or frame, even if the code repeats it with `count`. Only parts that
  * cannot exist without their owner are drawn as the owner: rules of an event bus, instances of Aurora.
  * Addresses, modules, variables and supporting resources stay on the Terraform tab.
@@ -39,9 +40,8 @@ export function awsGraph(source: Graph): AwsGraph {
     if (n.type === "group") continue;
     if (!belongs(n, linked)) { hidden++; continue; }
     const node = asAws(n), copies = n.copies;
-    if (!copies) { nodes.set(n.id, n.type === "tier" ? together(node) : node); continue; }
+    if (!copies) { if (n.type !== "tier") nodes.set(n.id, node); continue; }
     const { count: _, copies: __, ...one } = node, zone = SUBNET.test(one.type);
-    if (zone) nodes.set(n.id, together({ ...one, title: tidy(n.name, one.service) }));
     for (const c of copies) {
       const { change: ___, ...rest } = one, change = c.change === undefined ? n.change : c.change;
       nodes.set(c.id, { ...rest, id: c.id, title: zone ? tidy(c.name, one.service) : c.name, facts: c.facts, subtitle: c.facts.map(([, v]) => v).join(" · "), places: c.places, ...(change && { change }) });
@@ -80,11 +80,6 @@ export function awsGraph(source: Graph): AwsGraph {
     if (list.length > 1) absorb({ ...plain(list[0]!), id: `bus:${list[0]!.parent ?? ""}`, title: `default bus, ${list.length} rules` }, list);
   }
 
-  for (const n of nodes.values()) if (n.places.length > 1 && !SUBNET.test(n.type) && !SINGLE.has(n.type)) for (const s of n.places) {
-    const zone = nodes.get(lookup(s) ?? "");
-    if (zone && zone.id !== n.id && SUBNET.test(zone.type) && !(zone.usedBy ??= []).includes(n.service)) zone.usedBy.push(n.service);
-  }
-
   let edges = convert(source, nodes, ends);
 
   if (nodes.size) {
@@ -107,47 +102,39 @@ export function awsGraph(source: Graph): AwsGraph {
 }
 
 /**
- * Finds the frame of every node. A resource in one subnet is drawn in that subnet. A resource in several subnets
- * is drawn next to them, in a frame around the subnets of one tier, and that frame exists only for this.
+ * Finds the frame of every node. A resource in one subnet is drawn in that subnet. Subnets with common resources
+ * become one group, and such a resource belongs to the group: it is drawn across the subnets it uses.
  */
 function settle(source: Graph, nodes: Map<string, GNode>, parentOf: (id: string | undefined) => string | undefined): void {
-  const all = [...nodes.values()], around = new Map<string, string>();
+  const all = [...nodes.values()];
   const up = (id: string | undefined): string[] => { const out: string[] = []; for (let at = id; at && !out.includes(at); at = nodes.get(at)?.parent) out.push(at); return out; };
+  /** A repeated subnet as a whole means all its copies. */
+  const placesOf = (n: GNode): string[] => [...new Set(n.places.flatMap((id) => (nodes.has(id) ? [id] : source.nodes.get(id)?.copies?.map((c) => c.id) ?? [])))].filter((id) => id !== n.id && nodes.has(id));
   const home = (n: GNode): string | undefined => {
-    const [first, ...rest] = [...new Set(n.places)].filter((id) => id !== n.id && nodes.has(id)).map(up);
+    const [first, ...rest] = placesOf(n).map(up);
     return first ? first.find((id) => rest.every((r) => r.includes(id))) : parentOf(source.nodes.get(blockOf(n.id))?.parent);
   };
   const assign = (n: GNode, parent: string | undefined) => { if (parent && parent !== n.id) n.parent = parent; else delete n.parent; };
+  const isZone = (id: string) => SUBNET.test(nodes.get(id)!.type);
+  for (const n of all) if (n.container && !SUBNET.test(n.type)) assign(n, home(n));
+  for (const n of all) if (SUBNET.test(n.type)) assign(n, home(n));
+  for (const n of all) if (!n.container) assign(n, home(n));
 
-  const frames = all.filter((n) => n.type === GROUP), zones = all.filter((n) => SUBNET.test(n.type));
-  for (const n of all) if (n.container && n.type !== GROUP && !SUBNET.test(n.type)) assign(n, home(n));
-  for (const z of zones) {
-    const block = blockOf(z.id), tier = source.nodes.get(block)?.parent;
-    assign(z, home(z));
-    if (block !== z.id && nodes.has(block)) around.set(z.id, block);
-    if (tier?.startsWith("tier:")) around.set(block === z.id ? z.id : block, tier);
+  /** A subnet → the first subnet of its group. */
+  const first = new Map<string, string>(), lead = (id: string): string => (first.has(id) ? lead(first.get(id)!) : id);
+  const shared = all.flatMap((n) => {
+    const zones = n.container || SINGLE.has(n.type) ? [] : placesOf(n).filter(isZone);
+    return zones.length > 1 && new Set(zones.map((z) => nodes.get(z)!.parent)).size === 1 ? [{ n, zones }] : [];
+  });
+  for (const { zones } of shared) for (const z of zones) { const a = lead(zones[0]!), b = lead(z); if (a !== b) first.set(b, a); }
+  const groups = new Map<string, string>();
+  for (const { n, zones } of shared) {
+    const key = lead(zones[0]!), id = `${GROUP}:${key}`, parent = nodes.get(key)!.parent;
+    if (!groups.has(key)) { groups.set(key, id); nodes.set(id, { ...virtual(id, "", true), type: GROUP, cat: "network", service: "Subnets", ...(parent && { parent }) }); }
+    n.across = zones;
   }
-  // A frame around subnets makes sense only when they are all in one network.
-  for (const f of frames) {
-    const own = zones.filter((z) => around.get(z.id) === f.id || around.get(around.get(z.id) ?? "") === f.id);
-    const nets = new Set(own.map((z) => z.parent));
-    if (own.length > 1 && nets.size === 1) assign(f, own[0]!.parent); else nodes.delete(f.id);
-  }
-  for (const [id, frame] of around) { const n = nodes.get(id), f = nodes.get(frame); if (n && f) n.parent = f.id; }
-  for (const n of all) if (nodes.has(n.id) && !n.container) assign(n, home(n));
-  const inner = (f: GNode) => up(f.id).length;
-  for (const f of frames.filter((x) => nodes.has(x.id)).sort((a, b) => inner(b) - inner(a))) {
-    const kids = [...nodes.values()].filter((n) => n.parent === f.id);
-    if (kids.some((n) => !SUBNET.test(n.type) && n.type !== GROUP)) continue;
-    for (const k of kids) assign(k, f.parent);
-    nodes.delete(f.id);
-  }
-}
-
-/** The frame around several subnets of one tier. */
-function together(n: GNode): GNode {
-  const { count: _, copies: __, change: ___, ...rest } = n;
-  return { ...rest, type: GROUP, virtual: true, service: `${n.service}s`, subtitle: "", facts: [], changes: [], print: new Map() };
+  for (const n of all) if (SUBNET.test(n.type)) { const id = groups.get(lead(n.id)); if (id) n.parent = id; }
+  for (const { n, zones } of shared) n.parent = groups.get(lead(zones[0]!))!;
 }
 
 function belongs(n: GNode, linked: Set<string>): boolean {
@@ -297,7 +284,7 @@ function entrances(nodes: Map<string, GNode>, edges: GEdge[]): GEdge[] {
   const feeds = new Set(edges.filter((e) => e.kind === "traffic").map((e) => e.from));
   const vpcOf = (n: GNode): string | undefined => { for (let at: GNode | undefined = n; at; at = nodes.get(at.parent ?? "")) if (VPC.test(at.type)) return at.id; return undefined; };
   for (const n of nodes.values()) {
-    const direct = n.cat === "compute" && n.open.length > 0 && nodes.get(n.parent ?? "")?.tone === "public";
+    const direct = n.cat === "compute" && n.open.length > 0 && (n.across ?? [n.parent ?? ""]).every((id) => nodes.get(id)?.tone === "public");
     if (fed.has(n.id) || !(n.exposed || direct)) continue;
     const vpc = vpcOf(n);
     const gateway = vpc && [...nodes.values()].find((x) => x.type === "aws_internet_gateway" && x.parent === vpc);

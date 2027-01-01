@@ -103,7 +103,17 @@ main { flex: 1; display: flex; min-height: 0; }
 .chips { display: flex; justify-content: space-around; padding: 12px 6px 0; }
 .chip { display: flex; align-items: center; gap: 3px; padding: 3px; }
 button.chip:hover { background: #00000012; }
-.hollow { margin: 14px 0 0; text-align: center; color: var(--soft); }
+/* One resource across several subnets. */
+.card.across .icon, .card.across .caption { position: relative; }
+.card.across { display: flex; align-items: center; justify-content: center; gap: 10px; padding-left: var(--left); padding-right: calc(100% - var(--left) - var(--wide)); }
+.part-of, .join { position: absolute; top: 0; bottom: 0; }
+.part-of { background: #fff; border: 1.5px solid var(--tone); border-radius: 8px; }
+.join { top: 50%; bottom: auto; border-top: 1.5px dashed var(--tone); }
+.across .icon { flex: none; }
+.across .caption { top: 0; left: 0; width: auto; max-width: 150px; margin: 0; text-align: left; }
+.across:hover .part-of { background: #fafbfc; }
+.frame.grid { border: 0; pointer-events: none; }
+.focus .across:not(.lit) { opacity: .3; }
 
 .sign { flex: none; font-weight: 700; }
 .sign.added { color: var(--add); } .sign.removed { color: var(--del); } .sign.modified, .sign.affected { color: var(--mod); }
@@ -138,6 +148,10 @@ button.chip:hover { background: #00000012; }
 .card.selected:not(.closed) .icon, .card.closed.selected, .frame.selected { outline: 2px solid #1a73e8; outline-offset: 3px; }
 .card.infile:not(.closed, .selected, .changed) .icon { outline: 2px solid #1a73e880; outline-offset: 3px; }
 .card.usedbyfile:not(.closed, .selected, .changed) .icon { outline: 1px dashed #1a73e8a0; outline-offset: 3px; }
+.card.across .icon { outline: 0 !important; }
+.card.across.changed .part-of { outline: 2px solid var(--chg); }
+.card.across.affected .part-of { outline-style: dotted; }
+.card.across.selected .part-of { outline: 2px solid #1a73e8; outline-offset: 1px; }
 .stage :focus-visible { outline: 2px solid #1a73e8; outline-offset: 2px; }
 
 /* From afar only names are readable, so they grow and the details disappear. */

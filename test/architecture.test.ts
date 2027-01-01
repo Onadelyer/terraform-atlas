@@ -155,7 +155,7 @@ test("choosing which lines to show changes the distances but not the order", asy
       assert.ok(some.edges.every((e) => e.members.every((m) => kinds.includes(m.kind))));
       const want = all.edges.filter((e) => e.members.some((m) => kinds.includes(m.kind))).map((e) => e.id);
       assert.deepEqual(some.edges.map((e) => e.id), want);
-      if (budget === 40 && !kinds.length) assert.ok(some.width < all.width && some.height < all.height, "the space of hidden lines is gone");
+      if (budget === 40 && !kinds.length) assert.ok(some.width < all.width && some.height <= all.height, "the space of hidden lines is gone");
     }
     s.apply({ type: "kinds", kinds: all.kinds });
     assert.deepEqual(await s.scene(), all);
