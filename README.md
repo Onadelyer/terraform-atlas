@@ -26,6 +26,14 @@ In VS Code, press F5, open `main.tf` and run the command "Terraform Atlas: Open 
 npm run check   # types, tests, build
 ```
 
+## Pull requests
+
+Every pull request to `main` gets a comment with the pictures of all examples. Changed diagrams are shown before and after. The pull request can be merged only after a person approves the diagrams: open the run from the comment, then **Review deployments** → **diagram-review** → **Approve and deploy**. A new push needs a new approval.
+
+- `.github/workflows/build_images.yml` draws, posts and waits. `scripts/compare-images.ts` finds the changes.
+- The reviewer is set in Settings → Environments → `diagram-review`, and the block itself in Settings → Rules → Rulesets.
+- The pictures are stored in the `diagram-previews` branch. Do not merge it.
+
 ## How to add an AWS service
 
 One line in `src/core/catalog.ts`:
