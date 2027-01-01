@@ -1,7 +1,7 @@
 import path from "node:path/posix";
 import type { Category, EdgeKind } from "./catalog.ts";
 import { CLOUD } from "./aws.ts";
-import type { Change, GNode, Graph } from "./graph.ts";
+import type { Change, GEdge, GNode, Graph } from "./graph.ts";
 
 export type Lens = "aws" | "terraform";
 
@@ -14,6 +14,7 @@ export interface ViewState {
   full: string[];
   /** Stacks of identical resources shown item by item. */
   split: string[];
+  /** Which lines are drawn. This does not affect the view, only the distances: see fit.ts. */
   kinds: EdgeKind[];
 }
 
@@ -186,9 +187,10 @@ export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph,
   const seat = new Map<string, string>();
   let visible = 0;
 
+  const links = state.lens === "aws" ? graph.edges.filter((e) => e.kind !== "ref") : graph.edges;
   // Among equals, the busiest ones stay visible: the lines are the point of the diagram.
   const degree = new Map<string, number>();
-  for (const e of graph.edges) if (state.kinds.includes(e.kind)) for (const id of [e.from, e.to]) degree.set(id, (degree.get(id) ?? 0) + 1);
+  for (const e of links) for (const id of [e.from, e.to]) degree.set(id, (degree.get(id) ?? 0) + 1);
   const worth = (n: GNode): number => rank(n) + Math.min(60, 6 * [n, ...tree.inside(n.id)].reduce((s, x) => s + (degree.get(x.id) ?? 0), 0));
 
   const seatAll = (n: GNode, at: string) => { seat.set(n.id, at); for (const x of tree.inside(n.id)) seat.set(x.id, at); };
@@ -234,7 +236,7 @@ export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph,
     ];
   };
 
-  const roots = list("", tree.children("")), edges = liftEdges(graph, state, tree, seat);
+  const roots = list("", tree.children("")), edges = liftEdges(links, state.lens, tree, seat);
   const ends = new Map<string, VEdge[]>();
   for (const e of edges) for (const id of [e.from, e.to]) if (id.startsWith("more:")) ends.set(id, [...(ends.get(id) ?? []), e]);
   const busy = new Map([...ends].filter(([, l]) => l.length > MORE_LINES)), dropped = new Set([...busy.values()].flat());
@@ -244,25 +246,27 @@ export function buildView(graph: Graph, state: ViewState, tree = new Tree(graph,
 }
 
 /** An end inside a collapsed container is lifted to it, and identical lines are merged. */
-function liftEdges(graph: Graph, state: ViewState, tree: Tree, seat: Map<string, string>): VEdge[] {
-  const out = new Map<string, VEdge & { changes: Set<Change | undefined> }>();
-  for (const e of graph.edges) {
-    if (!state.kinds.includes(e.kind)) continue;
+function liftEdges(links: GEdge[], lens: Lens, tree: Tree, seat: Map<string, string>): VEdge[] {
+  const out = new Map<string, Omit<VEdge, "kind" | "change"> & { links: GEdge[] }>();
+  for (const e of links) {
     const from = seat.get(e.from), to = seat.get(e.to);
     if (!from || !to || from === to || tree.ancestors(from).includes(to) || tree.ancestors(to).includes(from)) continue;
-    const id = `${from}→${to}`, back = state.lens === "terraform" ? out.get(`${to}→${from}`) : undefined;
+    const id = `${from}→${to}`, back = lens === "terraform" ? out.get(`${to}→${from}`) : undefined;
     const hit = out.get(id) ?? back;
     if (hit && hit === back) hit.both = true;
-    if (!hit) { out.set(id, { id, from, to, kind: e.kind, members: [e.id], changes: new Set([e.change]) }); continue; }
-    if (KIND_ORDER.indexOf(e.kind) < KIND_ORDER.indexOf(hit.kind)) hit.kind = e.kind;
+    if (!hit) { out.set(id, { id, from, to, members: [e.id], links: [e] }); continue; }
     hit.members.push(e.id);
-    hit.changes.add(e.change);
+    hit.links.push(e);
   }
-  return [...out.values()].map(({ changes, ...e }) => {
-    const [only] = changes;
-    const change = changes.size === 1 ? only : "modified";
-    return { ...e, ...(change && { change }) };
-  });
+  return [...out.values()].map(({ links, ...e }) => ({ ...e, ...lookOf(links) }));
+}
+
+/** How to draw a line that stands for these connections: the most important type wins. */
+export function lookOf(links: Pick<GEdge, "kind" | "change">[]): Pick<VEdge, "kind" | "change"> {
+  const kind = KIND_ORDER.find((k) => links.some((l) => l.kind === k))!;
+  const changes = new Set(links.map((l) => l.change)), [only] = changes;
+  const change = changes.size === 1 ? only : "modified";
+  return { kind, ...(change && { change }) };
 }
 
 function chipsOf(leaves: GNode[]): Chip[] {

@@ -110,6 +110,12 @@ If security group B has an ingress rule whose source is security group A, all re
 
 The most important and most connected resources stay visible, and the rest go to the "N more" card. If more than five lines lead to that card, only their number is shown on it. Click the card to see everything.
 
+## Showing only some lines
+
+The Traffic, Events, Network access and Data buttons show or hide lines, and the diagram fits itself to them. Distances, frame sizes and proportions change, but it stays the same diagram: what was to the left of, or above, its neighbour stays there. The top left corner and the zoom do not change, and everything moves smoothly together.
+
+The order comes from the layout with all connections. `src/core/fit.ts` then removes the space that hidden lines needed. When all lines are shown again, the diagram is exactly as before.
+
 ## How to see the code of a connection
 
 Click an arrow. The panel shows the Terraform code that created it: the relevant line is highlighted with one line of context around it, and the block header is above, for example `resource "aws_lb" "public" {`.

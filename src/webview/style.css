@@ -68,6 +68,8 @@ main { flex: 1; display: flex; min-height: 0; }
   background-size: calc(40px * var(--k, 1)) calc(40px * var(--k, 1)); background-position: var(--x, 0) var(--y, 0); }
 .stage button { color: inherit; }
 .frame, .card { position: absolute; top: 0; left: 0; transition: transform .28s ease-out, width .28s ease-out, height .28s ease-out, opacity .15s; }
+/* While the diagram fits itself to the lines, main.ts moves everything together. */
+.morph .frame, .morph .card { transition: none; }
 .frame { border: 1px solid var(--tone, var(--slate)); }
 .frame.virtual { border-style: dashed; }
 .frame.cloud { background: #ffffffb0; }
@@ -121,6 +123,10 @@ button.chip:hover { background: #00000012; }
 .edge path { fill: none; }
 .edge .line { stroke: var(--e); stroke-width: 1.2; stroke-dasharray: var(--dash, none); transition: opacity .15s; }
 .edge .hit { stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: pointer; }
+.edge.entering { animation: appear .2s .5s ease-out backwards; }
+.edge.leaving { animation: appear .12s ease-in reverse forwards; }
+.edge.leaving .hit { pointer-events: none; }
+@keyframes appear { from { opacity: 0; } }
 .edge:hover .line, .edge.lit .line { stroke-width: 2.4; }
 .arrow path { fill: var(--e); }
 .many circle { fill: #fff; stroke: var(--e); }
@@ -168,7 +174,7 @@ button.chip:hover { background: #00000012; }
 .status { display: flex; flex-wrap: wrap; gap: 2px 18px; padding: 4px 12px; border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
 .problem { color: var(--del); }
 .busy .status::before { content: "Updating…"; }
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 .bar:has(.help) { position: relative; z-index: 5; }
 .kinds[hidden] { display: none; }
 /* On the Terraform tab references are the main thing, so the lines are solid and prominent. */
