@@ -20,6 +20,7 @@ const KINDS: { kind: EdgeKind; label: string; hint: string }[] = [
   { kind: "event", label: "Events", hint: "Messages, subscriptions, triggers" },
   { kind: "access", label: "Network access", hint: "Connections allowed by security groups" },
   { kind: "data", label: "Data", hint: "Reads and writes to databases and storage" },
+  { kind: "route", label: "Way out", hint: "How subnets reach the internet: route tables, NAT and internet gateways" },
   { kind: "ref", label: "References", hint: "One resource mentions another in the code" },
 ];
 const CHANGE: Record<Change, { sign: string; label: string }> = {
@@ -274,7 +275,7 @@ function iconElement(n: SceneNode): HTMLElement {
   const d = n.data!;
   const pick = () => select({ kind: "node", id: n.id });
   const times = d.count === undefined ? "" : ` (×${d.count})`;
-  const aws = scene!.lens === "aws", users = d.type === "users";
+  const aws = scene!.lens === "aws", users = d.type === "users" || d.type === "internet";
   const [main, second] = aws && d.service ? [d.service, n.title] : [n.title, d.service];
   const hint = [[d.service, n.title].filter(Boolean).join(": ") + times, d.subtitle, !aws && d.count === "?" ? "The count will be known after terraform plan" : "", n.spans && `One resource in ${d.across?.length} subnets`].filter(Boolean).join("\n");
   const el = h("div", { class: `card${users ? " users" : ""}${n.spans ? " across" : ""}${d.change ? ` changed ${d.change}` : ""}`, role: "button", tabindex: 0, "data-id": n.id, title: hint, "aria-label": `${d.service} ${n.title}${times}${n.spans ? `, in ${d.across?.length} subnets` : ""}` },
@@ -305,13 +306,14 @@ function groupElement(n: SceneNode): HTMLElement {
   const toggle = () => { if (!hollow && !fixed) command({ type: "toggle", id: n.id, open: !open }); };
   const times = d.count === undefined ? "" : ` (×${d.count})`;
   const name = d.service && n.title && d.service !== n.title ? `${d.service}: ${n.title}` : n.title || d.service;
-  const head = h("div", { class: "head", title: `${name}${times}${d.subtitle ? `\n${d.subtitle}` : ""}${hollow ? "\nNo resources" : fixed ? "" : `\nDouble-click: ${open ? "collapse" : "expand"}`}` },
+  const zone = /subnet$|^tier$/.test(d.type);
+  const head = h("div", { class: `head${zone && !n.empty ? " two" : ""}`, title: `${name}${times}${d.subtitle ? `\n${d.subtitle}` : ""}${hollow ? "\nNo resource in this code works here" : fixed ? "" : `\nDouble-click: ${open ? "collapse" : "expand"}`}` },
     look.icon && glyph(look.icon, look.color, 25),
-    h("span", { class: "name" }, h("span", {}, name !== n.title && n.title && h("i", {}, `${d.service}: `), (n.title || d.service) + times), d.subtitle && h("small", {}, d.subtitle)),
+    h("span", { class: "name" }, h("span", {}, name !== n.title && n.title && h("i", {}, `${d.service}: `), (n.title || d.service) + times), d.subtitle && h("small", {}, d.subtitle)), n.empty && h("em", {}, "empty"),
     d.change && h("span", { class: `sign ${d.change}`, title: CHANGE[d.change].label }, CHANGE[d.change].sign), tallyMarks(n),
     !hollow && !fixed && h("button", { class: "toggle", "aria-expanded": open, title: open ? "Collapse" : "Expand", "aria-label": `${open ? "Collapse" : "Expand"} ${n.title}`, on: { click: (e: Event) => { e.stopPropagation(); toggle(); } } }, open ? "−" : "+"));
   const kind = ["aws_subnet", "aws_default_subnet"].includes(d.type) ? "subnet" : d.virtual ? "virtual" : "solid";
-  const el = h("div", { class: `${open || n.column ? "frame" : "card closed"} ${fixed ? "cloud" : kind}${d.tone ? ` ${d.tone}` : ""}${d.change ? ` changed ${d.change}` : ""}`, "data-id": n.id }, head,
+  const el = h("div", { class: `${open || n.column ? "frame" : `card closed${n.empty ? " empty-zone" : ""}`} ${fixed ? "cloud" : kind}${d.tone ? ` ${d.tone}` : ""}${d.change ? ` changed ${d.change}` : ""}`, "data-id": n.id }, head,
     !open && !hollow && h("div", { class: "chips" }, ...n.chips.map((c) =>
       h("button", { class: "chip", title: `${c.label}: ${c.count}. Click to open the path to them`, "aria-label": `${c.label}: ${c.count}`, on: { click: (e: Event) => { e.stopPropagation(); command({ type: "reveal", ids: c.ids }); } } }, icon(c.type, 24), `×${c.count}`)),
       n.extra > 0 && h("span", { class: "chip" }, `+${n.extra}`)));
@@ -608,6 +610,7 @@ function panelBody(): (Node | string)[] | undefined {
     section("Labels", list(d.badges.map((b) => h("li", {}, h("button", { class: "link", on: { click: () => select({ kind: "badge", id: b.id }) } }, `${b.short} ${b.label}`))))),
   ]);
   if (d.type === "users") return clean([h("h2", {}, n.title), h("p", { class: "muted" }, "Requests from the internet"), section("Connections", list(links.map((m) => edgeRow(m, id))))]);
+  if (d.type === "internet") return clean([h("h2", {}, n.title), h("p", { class: "muted" }, "Where resources inside the network can connect to. Nothing here means that the internet can connect to them."), section("Connections", list(links.map((m) => edgeRow(m, id))))]);
   const facts: [string, string][] = [...d.facts, ...(typeof d.count === "number" && d.count > 1 ? [["Count", String(d.count)] as [string, string]] : [])];
   const guards = (short: string) => d.badges.filter((b) => b.short === short).map((b) => h("li", {}, h("button", { class: "link", on: { click: () => select({ kind: "badge", id: b.id }) } }, b.label)));
   return clean([

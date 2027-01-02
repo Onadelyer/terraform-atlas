@@ -10,7 +10,7 @@
   --mod: var(--vscode-gitDecoration-modifiedResourceForeground, #dcb25a);
   /* The canvas is always light, like a sheet in draw.io: the official AWS colors are designed for a white background. */
   --paper: #fff; --slate: #232f3e; --soft: #5a6472;
-  --traffic: #232f3e; --event: #d6126f; --access: #7d8998; --data: #2f55c7; --ref: #a3abb5;
+  --traffic: #232f3e; --event: #d6126f; --access: #7d8998; --data: #2f55c7; --route: #a078e0; --ref: #a3abb5;
   --p-add: #2b7d2b; --p-del: #c7251f; --p-mod: #b36b00;
 }
 body.vscode-light {
@@ -85,6 +85,8 @@ main { flex: 1; display: flex; min-height: 0; }
 .name span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .name small { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; opacity: .85; }
 .name i { font-style: normal; }
+.two .name { flex-direction: column; gap: 0; line-height: 12px; }
+.two .name span, .two .name small { flex: none; max-width: 100%; }
 .toggle { flex: none; width: 17px; height: 17px; padding: 0; line-height: 14px; font-size: 14px; background: #fff; border: 1px solid currentColor; }
 .stage .toggle:hover { background: var(--slate); color: #fff; }
 
@@ -100,6 +102,8 @@ main { flex: 1; display: flex; min-height: 0; }
 .more:hover .pile { background: #eef1f4; }
 .card.closed { background: #fff; border: 1px solid var(--tone); }
 .card.closed.virtual { border-style: dashed; }
+.card.closed.empty-zone.public, .card.closed.empty-zone.private { background: #fff; border: 1px dashed color-mix(in srgb, var(--tone) 55%, transparent); }
+.head em { flex: none; padding-right: 4px; font-style: normal; font-size: 11px; color: var(--soft); }
 .chips { display: flex; justify-content: space-around; padding: 12px 6px 0; }
 .chip { display: flex; align-items: center; gap: 3px; padding: 3px; }
 button.chip:hover { background: #00000012; }
@@ -127,9 +131,9 @@ button.chip:hover { background: #00000012; }
 .card.removed .caption b { text-decoration: line-through; }
 .card.closed.changed, .frame.changed { border-color: var(--chg); }
 
-.traffic { --e: var(--traffic); } .event { --e: var(--event); --dash: 7 4; } .access { --e: var(--access); --dash: 2 4; } .data { --e: var(--data); } .ref { --e: var(--ref); --dash: 1 5; }
+.traffic { --e: var(--traffic); } .event { --e: var(--event); --dash: 7 4; } .access { --e: var(--access); --dash: 2 4; } .data { --e: var(--data); } .route { --e: var(--route); } .ref { --e: var(--ref); --dash: 1 5; }
 .edge.added, .arrow.added { --e: var(--p-add); } .edge.removed, .arrow.removed { --e: var(--p-del); --dash: 5 5; }
-.kind.traffic { --k: var(--ink); } .kind.event { --k: #e8408f; } .kind.access { --k: #8d99a8; } .kind.data { --k: #5b82f0; } .kind.ref { --k: #8b939d; }
+.kind.traffic { --k: var(--ink); } .kind.event { --k: #e8408f; } .kind.access { --k: #8d99a8; } .kind.data { --k: #5b82f0; } .kind.route { --k: #a078e0; } .kind.ref { --k: #8b939d; }
 .edge path { fill: none; }
 .edge .line { stroke: var(--e); stroke-width: 1.2; stroke-dasharray: var(--dash, none); transition: opacity .15s; }
 .edge .hit { stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: pointer; }

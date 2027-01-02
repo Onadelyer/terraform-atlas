@@ -125,7 +125,7 @@ const MAX_NEAR = 2;
 /** So many separate icons help nobody, so the resource stays one icon with a number. */
 const MAX_COPIES = 100;
 const MAX_ACCESS_PAIRS = 400;
-export const KIND_RANK: EdgeKind[] = ["traffic", "event", "data", "access", "ref"];
+export const KIND_RANK: EdgeKind[] = ["traffic", "event", "data", "access", "route", "ref"];
 
 /** A found node or label and the lines that led to it. */
 interface Hit { id: string; trail: Place[] }
@@ -148,6 +148,8 @@ class Builder {
   private readonly listenersOf = new Map<string, Resource[]>();
   private readonly detailsOf = new Map<string, Resource[]>();
   private readonly slotsOf = new Map<Module, Slot[]>();
+  /** subnet or network → its route tables, and the lines that attach them. */
+  private readonly tablesOf = new Map<string, { table: string; picks?: string[]; trail: Place[] }[]>();
   private readonly scopes = new Map<string, Scope["copy"]>();
 
   constructor(project: Project) {
@@ -470,8 +472,12 @@ class Builder {
       if (r.type === "aws_main_route_table_association") for (const v of resources(r, "vpc_id")) for (const t of resources(r, "route_table_id")) main.set(v.address, t.address);
       if (/^aws_(default_)?route_table$/.test(r.type) && toIgw(r, "route.gateway_id")) isPublic.add(r.address);
       if (r.type === "aws_route" && toIgw(r, "gateway_id")) for (const t of resources(r, "route_table_id")) isPublic.add(t.address);
-      if (r.type === "aws_route_table_association") for (const n of resources(r, "subnet_id")) for (const t of resources(r, "route_table_id")) push(tables, n.address, t.address);
+      if (r.type === "aws_route_table_association") for (const n of resources(r, "subnet_id")) for (const t of this.at(r, "route_table_id")) if (t.kind === "resource") {
+        push(tables, n.address, t.resource.address);
+        push(this.tablesOf, n.address, { table: t.resource.address, trail: t.trail, ...(t.picks && { picks: t.picks }) });
+      }
     }
+    for (const [vpc, table] of main) push(this.tablesOf, vpc, { table, trail: [] });
     const leads = (table: string) => isPublic.has(table) || isPublic.has(main.get(table) ?? "");
     for (const n of this.nodes.values()) {
       if (n.type === "aws_default_subnet") n.tone = "public";
@@ -660,6 +666,7 @@ class Builder {
       }
     }
     this.linkGateways();
+    this.linkRoutes();
     this.linkSecurityGroups();
     this.linkOrigins();
     this.linkGlue();
@@ -681,6 +688,32 @@ class Builder {
         if (internal && evaluate(internal.expr, { module: r.module, block: r.block }) !== false) continue;
         const about = "There is no direct reference in the code. The load balancer is public because it does not have internal = true, and its VPC has an Internet Gateway.";
         this.connect(igw.id, lb.id, this.because("traffic", "public load balancer", internal ? [{ file: r.block.file, line: internal.line }] : [], about), lb.id);
+      }
+    }
+  }
+
+  /**
+   * How a subnet gets out to the internet: through the gateway named in its route table. With one NAT gateway
+   * per zone, every copy of the subnet has its own, so these lines join exact copies: `aws_subnet.app[1]`.
+   */
+  private linkRoutes(): void {
+    const ways = new Map<string, Target[]>();
+    for (const r of this.active) {
+      if (/^aws_(default_)?route_table$/.test(r.type)) for (const p of ["route.nat_gateway_id", "route.gateway_id"]) for (const t of this.at(r, p)) push(ways, r.address, t);
+      if (r.type === "aws_route") for (const table of this.at(r, "route_table_id")) if (table.kind === "resource") {
+        for (const p of ["nat_gateway_id", "gateway_id"]) for (const t of this.at(r, p)) push(ways, table.resource.address, { ...t, trail: [...table.trail, ...t.trail] });
+      }
+    }
+    for (const n of [...this.nodes.values()]) {
+      if (!/^aws_(default_)?subnet$/.test(n.type)) continue;
+      const vpc = this.chain(n.id).find((c) => VPC.test(this.nodes.get(c)?.type ?? "")), zones = n.copies?.map((c) => c.id) ?? [n.id];
+      for (const { table, picks, trail } of this.tablesOf.get(n.id) ?? this.tablesOf.get(vpc ?? "") ?? []) for (const t of ways.get(table) ?? []) {
+        if (t.kind !== "resource" || !/^aws_(nat|internet)_gateway$/.test(t.resource.type) || !this.nodes.has(t.resource.address)) continue;
+        const gates = this.exact(t.resource.address, t.picks, {}), reason = this.because("route", "route table", chain(trail, t.trail));
+        for (const [i, from] of zones.entries()) {
+          const at = picks?.length === 1 && /^\d+$/.test(picks[0]!) ? Number(picks[0]) : i, to = gates[at % gates.length]!, id = `${from}→${to}`;
+          if (!this.edges.has(id)) this.edges.set(id, { id, from, to, kind: "route", notes: [], via: [table], reasons: [reason] });
+        }
       }
     }
   }

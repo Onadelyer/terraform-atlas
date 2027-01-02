@@ -9,7 +9,7 @@ import { mergeReasons } from "./snippet.ts";
  * cannot exist without their owner are drawn as the owner: rules of an event bus, instances of Aurora.
  * Addresses, modules, variables and supporting resources stay on the Terraform tab.
  */
-export const CLOUD = "cloud", USERS = "users";
+export const CLOUD = "cloud", USERS = "users", INTERNET = "internet";
 
 export const GROUP = "subnets";
 const VPC = /^aws_(default_)?vpc$/, SUBNET = /^aws_(default_)?subnet$/, BALANCER = /^aws_(a|e)?lb$/;
@@ -33,7 +33,7 @@ export interface AwsGraph extends Graph {
 
 export function awsGraph(source: Graph): AwsGraph {
   const nodes = new Map<string, GNode>(), into = new Map<string, string>(), repeated = new Map<string, string[]>();
-  const linked = new Set(source.edges.filter((e) => e.kind !== "ref").flatMap((e) => [e.from, e.to]));
+  const linked = new Set(source.edges.filter((e) => e.kind !== "ref" && e.kind !== "route").flatMap((e) => [e.from, e.to]));
   let hidden = 0;
 
   for (const n of source.nodes.values()) {
@@ -87,6 +87,8 @@ export function awsGraph(source: Graph): AwsGraph {
     for (const n of nodes.values()) if (!n.parent && n.type !== "aws_customer_gateway") n.parent = CLOUD;
     edges = [...entrances(nodes, edges), ...edges];
     nodes.set(CLOUD, cloud);
+    edges.push(...exits(source, nodes, edges));
+    if (edges.some((e) => e.to === INTERNET)) nodes.set(INTERNET, virtual(INTERNET, "Internet", false));
     if (edges.some((e) => e.from === USERS)) nodes.set(USERS, virtual(USERS, "Users", false));
   }
 
@@ -214,7 +216,7 @@ function convert(source: Graph, nodes: Map<string, GNode>, ends: (id: string) =>
   const out = new Map<string, GEdge & { states: Set<Change | undefined> }>();
   const balanced = new Set(source.edges.filter((e) => e.kind === "traffic").map((e) => e.from));
   const above = (id: string): string[] => { const p = nodes.get(id)?.parent; return p ? [p, ...above(p)] : []; };
-  for (const e of source.edges) for (const [from, to] of pairs(e, source, ends)) {
+  for (const e of source.edges) if (e.kind !== "route") for (const [from, to] of pairs(e, source, ends)) {
     if (from === to || above(from).includes(to) || above(to).includes(from)) continue;
     const a = nodes.get(from)!, b = nodes.get(to)!;
     const kind = meaning(e, a, b, balanced);
@@ -293,4 +295,33 @@ function entrances(nodes: Map<string, GNode>, edges: GEdge[]): GEdge[] {
   }
   for (const n of nodes.values()) if (/^aws_(internet_gateway|route53_zone|wafv2_web_acl)$/.test(n.type) && n.tone !== "private" && feeds.has(n.id) && !fed.has(n.id)) add(USERS, n.id, "This is an entry point: the service passes traffic on, but receives none from anything in this code.");
   return out;
+}
+
+/**
+ * The way out to the internet: subnet → NAT Gateway → Internet Gateway → internet. Subnets that stand together and
+ * leave through the same gateway share one line. An empty subnet has nobody to go out.
+ */
+function exits(source: Graph, nodes: Map<string, GNode>, edges: GEdge[]): GEdge[] {
+  const out = new Map<string, GEdge>();
+  const add = (from: string, to: string, e: Pick<GEdge, "via" | "reasons" | "change">) => {
+    const id = `${from}→${to}`, hit = out.get(id);
+    if (hit) { hit.reasons = mergeReasons([...hit.reasons, ...e.reasons], KIND_RANK); if (hit.change !== e.change) hit.change = "modified"; return; }
+    out.set(id, { id, from, to, kind: "route", notes: [], via: [...e.via], reasons: e.reasons, ...(e.change && { change: e.change }) });
+  };
+  const fed = (gate: string, id: string) => edges.some((e) => e.from === gate && e.to === id);
+  const routes = source.edges.filter((e) => e.kind === "route" && nodes.has(e.from) && nodes.has(e.to));
+  for (const e of routes) {
+    const zone = nodes.get(e.from)!, gate = nodes.get(e.to)!, inside = [...nodes.values()].filter((n) => n.parent === zone.id || n.across?.includes(zone.id));
+    const nats = inside.filter((n) => n.type === "aws_nat_gateway");
+    const from = nodes.get(zone.parent ?? "")?.type === GROUP ? zone.parent! : zone.id;
+    if (gate.type === "aws_nat_gateway") { if (inside.length > nats.length && !nats.includes(gate)) add(from, gate.id, e); continue; }
+    for (const n of nats) add(n.id, gate.id, e);
+    // What the gateway sends requests to is already connected with it.
+    if (inside.length > nats.length && !inside.some((n) => fed(gate.id, n.id))) add(from, gate.id, e);
+  }
+  const gates = new Set([...out.values()].map((e) => e.to).filter((id) => nodes.get(id)!.type === "aws_internet_gateway"));
+  for (const id of gates) if (!edges.some((e) => e.from === USERS && e.to === id)) {
+    add(id, INTERNET, { via: [], reasons: [{ kind: "route", note: "", about: "There is no direct reference in the code. An Internet Gateway connects its VPC with the internet.", steps: [] }] });
+  }
+  return [...out.values()];
 }

@@ -10,6 +10,7 @@ The diagram reads only Terraform code. It does not connect to AWS and does not s
 | **Events** | Pink dashed | A message, a trigger or a write to a queue | Subscriptions, event source mappings, EventBridge rules, DLQs |
 | **Data** | Blue solid | Work with a database, storage or a secret | IAM policies, environment variables, database security groups |
 | **Network access** | Grey dotted | The connection is allowed, but its purpose is unknown | Security group rules |
+| **Way out** | Violet solid | How a subnet reaches the internet | Route tables, NAT and Internet Gateways |
 
 An arrow starts at whoever initiates the interaction: application → database, queue → Lambda.
 
@@ -94,9 +95,19 @@ If security group B has an ingress rule whose source is security group A, all re
 
 ## When there are several signs
 
-- **One direction, different types:** one arrow remains, with the more important type. The order is traffic, events, data, network access.
+- **One direction, different types:** one arrow remains, with the more important type. The order is traffic, events, data, network access, way out.
 - **Opposite directions:** the weaker arrow is removed. If a queue triggers a Lambda, there will be no reverse "Lambda reads the queue". If the types are the same, both remain.
 - **A collapsed frame:** the arrows of its contents go to the frame, and the number on the line shows how many were merged.
+
+## Way out
+
+Shows how a subnet reaches the internet: subnet → NAT Gateway → Internet Gateway → Internet. The gateway is taken from `nat_gateway_id` or `gateway_id` in the route table of the subnet, or in the main table of its VPC.
+
+- **Direction:** resources inside can connect to the internet through this line. It does not mean that the internet can connect to them: that would be a traffic arrow from Users.
+- **No Users on the diagram** means that nothing in the code accepts requests from the internet.
+- **One gateway per zone:** each copy of a subnet has a line to its own NAT Gateway.
+- **Subnets with common resources** leave together: the line starts at their common edge.
+- **Empty subnets** have no line, because nothing in them goes out.
 
 ## Where a resource is placed
 
@@ -104,6 +115,9 @@ If security group B has an ingress rule whose source is security group A, all re
 - **A resource in several kinds of subnets** is drawn in the VPC.
 - **CloudFront, public Route 53 and WAF for CloudFront** are outside regions.
 - **A customer gateway** is an on-premises device, so it is outside AWS Cloud.
+
+- **A subnet with nothing in it** is a slim row marked "empty", below the other subnets of its network. It means that no resource in this code works there. Something may still start there later, for example servers that a Lambda function launches.
+- **What has no lines** stands in even rows below the flow. Networks outside AWS Cloud stand in a column on its left.
 
 ## One resource, one icon
 
@@ -124,7 +138,6 @@ Subnets with common resources stand side by side as columns, and each common res
 - **Resources of a single subnet** stay inside its column.
 - **A subnet in the middle that does not use the resource** is not covered: the box has a gap there, joined by a dashed line. The columns change places if that avoids the gap.
 - **What the box means depends on the service.** A load balancer or an interface endpoint has a network interface in every subnet. A database, ECS or Auto Scaling may use any of its subnets, and the code does not say which ones it uses right now.
-- **A subnet with nothing in it** has nothing that is known to work in it.
 - **There is no wide box** if the number of subnets is unknown, because then they are one frame with the resource inside, or if a server may be in any one of several subnets: it is drawn in the VPC.
 
 Folding only hides: a closed frame, or an "N more" card, opens with a click. Similar subnets and regions are all open or all closed. On the Terraform tab, one block of code is one icon, and "×3" is the number of its copies.
@@ -135,7 +148,7 @@ The most important and most connected resources stay visible, and the rest go to
 
 ## Showing only some lines
 
-The Traffic, Events, Network access and Data buttons show or hide lines, and the diagram fits itself to them. Distances, frame sizes and proportions change, but it stays the same diagram: what was to the left of, or above, its neighbour stays there. The top left corner and the zoom do not change, and everything moves smoothly together.
+The Traffic, Events, Network access, Data and Way out buttons show or hide lines, and the diagram fits itself to them. Distances, frame sizes and proportions change, but it stays the same diagram: what was to the left of, or above, its neighbour stays there. The top left corner and the zoom do not change, and everything moves smoothly together.
 
 The order comes from the layout with all connections. `src/core/fit.ts` then removes the space that hidden lines needed. When all lines are shown again, the diagram is exactly as before.
 

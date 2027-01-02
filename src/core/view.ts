@@ -16,7 +16,7 @@ export interface ViewState {
   kinds: EdgeKind[];
 }
 
-export const DEFAULT_KINDS: EdgeKind[] = ["traffic", "event", "access", "data"];
+export const DEFAULT_KINDS: EdgeKind[] = ["traffic", "event", "access", "data", "route"];
 export const initialState = (budget = 40): ViewState => ({ lens: "aws", budget, open: {}, full: [], kinds: [...DEFAULT_KINDS] });
 
 export interface Chip { type: string; short: string; label: string; cat: Category; count: number; ids: string[] }
@@ -50,7 +50,7 @@ const MAX_CHIPS = 4;
 /** More lines than this into a "more" card show nothing but their number. */
 const MORE_LINES = 5;
 const CAT_ORDER: Category[] = ["edge", "network", "compute", "messaging", "database", "storage", "security", "module", "monitoring", "other"];
-const KIND_ORDER: EdgeKind[] = ["traffic", "event", "data", "access", "ref"];
+const KIND_ORDER: EdgeKind[] = ["traffic", "event", "data", "access", "route", "ref"];
 
 export class Tree {
   readonly nodes: Map<string, GNode>;

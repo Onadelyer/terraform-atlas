@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { awsGraph, CLOUD, type AwsGraph } from "../src/core/aws.ts";
-import { buildView, initialState } from "../src/core/view.ts";
+import { buildView, DEFAULT_KINDS, initialState } from "../src/core/view.ts";
 import type { EdgeKind } from "../src/core/catalog.ts";
 import { Session } from "../src/core/session.ts";
 import { graphOf, shop } from "./helpers.ts";
@@ -44,6 +44,57 @@ resource "aws_route_table_association" "a" {
 }`);
   assert.equal(node(g, "aws_subnet.web").service, "Public subnet");
   assert.equal(node(g, "aws_subnet.db").service, "Private subnet");
+});
+
+const WAY_OUT = `
+resource "aws_vpc" "v" {}
+resource "aws_internet_gateway" "i" { vpc_id = aws_vpc.v.id }
+resource "aws_subnet" "web" {
+  count  = 2
+  vpc_id = aws_vpc.v.id
+}
+resource "aws_subnet" "app" {
+  count  = 2
+  vpc_id = aws_vpc.v.id
+}
+resource "aws_subnet" "spare" { vpc_id = aws_vpc.v.id }
+resource "aws_nat_gateway" "n" {
+  count     = 2
+  subnet_id = aws_subnet.web[count.index].id
+}
+resource "aws_route_table" "web" {
+  route { gateway_id = aws_internet_gateway.i.id }
+}
+resource "aws_route_table" "app" {
+  count = 2
+  route { nat_gateway_id = aws_nat_gateway.n[count.index].id }
+}
+resource "aws_route_table_association" "web" {
+  count          = 2
+  subnet_id      = aws_subnet.web[count.index].id
+  route_table_id = aws_route_table.web.id
+}
+resource "aws_route_table_association" "app" {
+  count          = 2
+  subnet_id      = aws_subnet.app[count.index].id
+  route_table_id = aws_route_table.app[count.index].id
+}
+resource "aws_route_table_association" "spare" {
+  subnet_id      = aws_subnet.spare.id
+  route_table_id = aws_route_table.app[0].id
+}`;
+const OUT = ["aws_internet_gateway.i route internet", "aws_nat_gateway.n[0] route aws_internet_gateway.i", "aws_nat_gateway.n[1] route aws_internet_gateway.i"];
+
+test("the way out: every subnet leaves through the NAT gateway of its own route table, and an empty one has no line", async () => {
+  const g = await aws(`${WAY_OUT}\nresource "aws_instance" "x" {\n count = 2\n subnet_id = aws_subnet.app[count.index].id\n}`);
+  assert.deepEqual(lines(g), ["aws_internet_gateway.i route internet", ...OUT.slice(1), "aws_subnet.app[0] route aws_nat_gateway.n[0]", "aws_subnet.app[1] route aws_nat_gateway.n[1]"]);
+  assert.match(g.edges.find((e) => e.from === "aws_subnet.app[0]")!.reasons[0]!.steps.flatMap((s) => s.lines).join("\n"), /nat_gateway_id/);
+});
+
+test("the way out: subnets that stand together share the line, and nobody goes out of a network without resources", async () => {
+  const shared = await aws(`${WAY_OUT}\nresource "aws_lambda_function" "f" { vpc_config { subnet_ids = aws_subnet.app[*].id } }`);
+  assert.deepEqual(lines(shared), [...OUT, "subnets:aws_subnet.app[0] route aws_nat_gateway.n[0]", "subnets:aws_subnet.app[0] route aws_nat_gateway.n[1]"]);
+  assert.deepEqual(lines(await aws(WAY_OUT)), OUT);
 });
 
 test("for: only the values that the expression takes are connected", async () => {
@@ -129,7 +180,7 @@ resource "aws_sqs_queue" "b" { policy = aws_sns_topic.a.arn }`);
 test("choosing which lines to show changes the distances but not the order", async () => {
   for (const [graph, budget] of [[await shop(), 40], [await shop(), 5]] as const) {
     const s = new Session(graph, budget);
-    s.apply({ type: "kinds", kinds: ["traffic", "event", "data", "access"] });
+    s.apply({ type: "kinds", kinds: [...DEFAULT_KINDS] });
     const all = await s.scene();
     for (const kinds of [["traffic"], ["event"], ["data", "access"], []] as EdgeKind[][]) {
       s.apply({ type: "kinds", kinds });
