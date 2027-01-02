@@ -66,6 +66,12 @@ function check({ nodes, edges }: Scene): void {
     assert.equal(covered, n.data!.across!.includes(c.id), `${n.id} and ${c.id}`);
   }
   for (const [i, a] of icons.entries()) for (const b of icons.slice(i + 1)) assert.ok(!touches(extent(a), extent(b)), `${a.id} × ${b.id}`);
+  for (const n of nodes) {
+    const f = at.get(n.parent), b = extent(n);
+    if (f) assert.ok(b.x >= f.box.x - 1 && b.y >= f.box.y - 1 && b.x + b.w <= f.box.x + f.box.w + 1 && b.y + b.h <= f.box.y + f.box.h + 1, `${n.id} is inside ${f.id}`);
+    if (f?.grid) continue;
+    for (const m of nodes) if (m.id > n.id && m.parent === n.parent) assert.ok(!touches(b, extent(m)), `${n.id} × ${m.id}`);
+  }
   for (const e of edges) {
     const [p, q] = [e.points[0]!, e.points.at(-1)!];
     for (const [point, id] of [[p, e.from], [q, e.to]] as const) {
@@ -97,6 +103,19 @@ test("a subnet in the middle that is not used is not covered, or the subnets cha
   const all = await new Session(await graphOf(net + lb("a", 0, 1) + lb("b", 1, 2) + lb("c", 0, 2)), 40).scene();
   check(all);
   assert.deepEqual(all.nodes.flatMap((n) => n.spans?.length ?? []).sort(), [1, 1, 2]);
+});
+
+test("subnets without resources are equal slim rows below the others", async () => {
+  const net = NET.replace("count  = 2", "count  = 5"), { nodes } = await new Session(await graphOf(`${net}resource "aws_instance" "i" { subnet_id = aws_subnet.s[1].id }`), 40).scene();
+  const used = nodes.find((n) => n.id === "aws_subnet.s[1]")!, empty = nodes.filter((n) => n.empty);
+  assert.equal(empty.length, 4);
+  assert.equal(new Set(empty.map((n) => `${n.box.w} ${n.box.h}`)).size, 1);
+  assert.ok(empty.every((n) => n.box.h < 30 && n.box.y >= used.box.y + used.box.h));
+});
+
+test("a subnet is not empty when a shared resource covers it", async () => {
+  const { nodes } = await new Session(await graphOf(`${NET}resource "aws_lb" "l" { subnets = ${IDS} }`), 40).scene();
+  assert.ok(nodes.every((n) => !n.empty));
 });
 
 test("a subnet with shared resources can be closed", async () => {

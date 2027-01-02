@@ -34,7 +34,7 @@ export const ICONS: Record<string, IconRef> = {
   aws_emrserverless_application: tile("emr", NET), aws_emr_studio: tile("emr", NET), aws_cloudwatch_event_api_destination: bare("internet", "#232F3E"),
   aws_config_configuration_recorder: tile("config", APP), aws_cloudtrail: tile("cloudtrail", APP), aws_guardduty_detector: tile("guardduty", SEC),
   aws_securityhub_account: tile("security hub", SEC), aws_accessanalyzer_analyzer: bare("access analyzer", SEC),
-  users: bare("users", "#232F3E"),
+  users: bare("users", "#232F3E"), internet: bare("internet", "#232F3E"),
   aws_glue_job: tile("glue", NET), aws_glue_crawler: bare("glue crawlers", NET), aws_glue_workflow: tile("glue", NET), aws_glue_catalog_database: bare("glue data catalog", NET),
   aws_athena_workgroup: tile("athena", NET), aws_emr_cluster: tile("emr", NET),
   aws_codebuild_project: tile("codebuild", DB), aws_codepipeline: tile("codepipeline", DB), aws_codedeploy_app: tile("codedeploy", DB), aws_codecommit_repository: tile("codecommit", DB),

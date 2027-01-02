@@ -12,7 +12,8 @@
 export type Role = "container" | "node" | "label" | "part" | "detail" | "hidden";
 export type Category =
   | "network" | "edge" | "compute" | "database" | "storage" | "messaging" | "security" | "monitoring" | "module" | "other";
-export type EdgeKind = "traffic" | "event" | "access" | "data" | "ref";
+/** `route`: the way out to the internet, from route tables. */
+export type EdgeKind = "traffic" | "event" | "access" | "data" | "route" | "ref";
 
 export interface LinkRule { from: string; to: string; kind: EdgeKind }
 

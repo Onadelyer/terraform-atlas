@@ -39,6 +39,8 @@ export interface SceneNode {
   spans?: Span[];
   grid?: true;
   column?: true;
+  caption?: number;
+  empty?: true;
 }
 
 export interface SceneEdge extends Omit<VEdge, "members"> {

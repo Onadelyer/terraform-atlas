@@ -3,7 +3,7 @@
 
 Every example as its diagram looks right after opening. Click a picture to see it at full size.
 
-Lines: **dark** is traffic, **pink dashed** is events, **blue** is data, **grey dotted** is network access.
+Lines: **dark** is traffic, **pink dashed** is events, **blue** is data, **grey dotted** is network access, **violet** is the way out to the internet.
 A wide box is one resource that works in every subnet it covers.
 
 ## shop

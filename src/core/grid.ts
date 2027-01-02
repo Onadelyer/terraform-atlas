@@ -1,11 +1,12 @@
-import { GAP, HEADER_H, ICON, LABEL_H, LABEL_W, PAD, headerWidth, type Box, type Piece, type Point } from "./layout.ts";
+import { GAP, HEADER_H, ICON, LABEL_W, PAD, captionHeight, headerWidth, type Box, type Piece, type Point } from "./layout.ts";
 import type { VEdge, VNode } from "./view.ts";
 
 /**
  * Subnets that share resources stand side by side as columns. A shared resource is one wide box across exactly
  * the subnets it uses. Everything with connections has a row of its own, so its lines run straight to the edge.
  */
-export const BAR_H = 72;
+/** As high as an icon, so that lines between neighbouring frames are straight and the frames stand level. */
+export const BAR_H = 60;
 const COLUMN_GAP = 12, INSET = 10, CHIPS_H = 50, LANE = 12, STEP = 10;
 
 /** Where a line leaves the grid (`y` is relative to it), and where it really starts or ends inside. */
@@ -28,7 +29,7 @@ export function grid(n: VNode, edges: VEdge[], far?: ReadonlyMap<string, number>
   const out: Grid = { w: 0, h: 0, boxes: new Map(), routes: new Map(), ports: [], spans: new Map() };
   const at = new Map<string, Span>();
   for (const c of columns) {
-    const w = Math.max(LABEL_W + 2 * PAD, headerWidth(c), c.chips.length * 58 + (c.extra ? 56 : 0));
+    const w = Math.max(LABEL_W + 2 * PAD, headerWidth(c, true), c.chips.length * 58 + (c.extra ? 56 : 0));
     at.set(c.id, { x: out.w, w });
     out.w += w + COLUMN_GAP;
   }
@@ -68,19 +69,19 @@ export function grid(n: VNode, edges: VEdge[], far?: ReadonlyMap<string, number>
     if (wide.includes(x)) { bar(x); continue; }
     const s = at.get(inside.get(x.id)!)!;
     icon(x, s.x + (s.w - LABEL_W) / 2, y);
-    y += ICON + LABEL_H + GAP / 2;
+    y += ICON + captionHeight(x) + GAP / 2;
   }
   for (const x of wide) if (!rows.includes(x)) bar(x);
   // Elements without lines need no row of their own.
   let deepest = y;
   for (const c of columns) {
     const s = at.get(c.id)!, list = inner.filter((x) => inside.get(x.id) === c.id && !rows.includes(x));
-    const fit = Math.max(1, Math.floor((s.w - PAD + GAP) / (LABEL_W + GAP)));
+    const tall = Math.max(0, ...list.map(captionHeight)), fit = Math.max(1, Math.floor((s.w - PAD + GAP) / (LABEL_W + GAP)));
     for (const [i, x] of list.entries()) {
       const inRow = Math.min(fit, list.length - Math.floor(i / fit) * fit), left = s.x + (s.w - inRow * LABEL_W - (inRow - 1) * GAP) / 2;
-      icon(x, left + (i % fit) * (LABEL_W + GAP), y + Math.floor(i / fit) * (ICON + LABEL_H + GAP / 2));
+      icon(x, left + (i % fit) * (LABEL_W + GAP), y + Math.floor(i / fit) * (ICON + tall + GAP / 2));
     }
-    deepest = Math.max(deepest, y + Math.ceil(list.length / fit) * (ICON + LABEL_H + GAP / 2));
+    deepest = Math.max(deepest, y + Math.ceil(list.length / fit) * (ICON + tall + GAP / 2));
   }
   out.h = Math.max(deepest, HEADER_H + 16);
   for (const c of columns) out.boxes.set(c.id, { ...at.get(c.id)!, y: 0, h: out.h });
@@ -96,6 +97,9 @@ export function grid(n: VNode, edges: VEdge[], far?: ReadonlyMap<string, number>
     const step = Math.min(STEP, (s.high - s.low) / Math.max(1, list.length)), middle = (s.low + s.high) / 2;
     list.forEach((e, i) => spots.set(`${e.id} ${e.from === id ? "from" : "to"}`, { x: side === "left" ? s.box.x : s.box.x + s.box.w, y: middle + (i - (list.length - 1) / 2) * step }));
   }
+  // A line of the whole group ends where an icon in a neighbouring frame has its middle, so that the frames stand level.
+  const busy = mine.flatMap((e) => (!local.includes(e) && inside.has(e.to) && e.to !== n.id ? [spots.get(`${e.id} to`)!.y] : [])), level = HEADER_H + 8 + ICON / 2;
+  for (const [i, e] of linesOf(n.id).entries()) spots.set(`${e.id} ${e.from === n.id ? "from" : "to"}`, { x: e.from === n.id ? out.w : 0, y: (busy.some((y) => Math.abs(y - level) < 2 * STEP) ? HEADER_H / 2 - 4 : level) + i * STEP });
   const reach = (e: VEdge) => Math.abs(spots.get(`${e.id} from`)!.y - spots.get(`${e.id} to`)!.y);
   for (const [i, e] of [...local].sort((a, b) => reach(a) - reach(b)).entries()) {
     const a = spots.get(`${e.id} from`)!, b = spots.get(`${e.id} to`)!, x = right + LANE * (i + 1);
